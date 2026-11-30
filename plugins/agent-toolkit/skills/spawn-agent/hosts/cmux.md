@@ -457,6 +457,14 @@ An empty `--surface` is your own surface here exactly as it is everywhere else i
 file, and a `pageup` that falls back to that default scrolls the session the user is
 reading.
 
+**On a worker waiting on a dialog, which is the case below, that line is refused.**
+cmux 0.65.2 answers `is waiting on a question or dialog, so nothing was sent` and exits
+1, for `pageup` exactly as for `enter`. Measured 2026-11-30. Add `--force` there, as
+`send-key … --force pageup` and `send-key … --force pagedown`. Both select nothing, so
+the registry's `waiting` is enough to justify the flag, even before the screen has shown
+the dialog. Usually the dialog is precisely what is scrolled out of view. §6 has the
+rule, including why the flag stays off for a surface that is not waiting.
+
 **The case this closes is the one the transcript cannot.** A long queued peer message
 pushes an **open dialog** off the top of the viewport, and the screen read then shows
 the queued text and no dialog at all. Reproduced 2026-08-27: a worker registered
@@ -501,7 +509,8 @@ the absence of the `fn+↓ to scroll` fragment rather than by the key having bee
 
 **Read first and key second at a worker sitting on a dialog.** `pageup` selects nothing
 and answers nothing, which is exactly why it is safe to aim at a blocked worker; every
-key you send after it is an answer.
+key you send after it is an answer. Each of those keys needs `--force`, and gets it only
+after the read (§6).
 
 ## 6. Keystrokes
 
@@ -519,6 +528,10 @@ REF=$(python3 "$S" "$l1" ref)
 python3 "$OC" "$(python3 "$S" "$l1" tty)" "$LEDGER" "$NAME" || exit 1
 cmux send-key --workspace "$WS" --surface "$REF" down
 ```
+
+That line is the gate, and it is not an answer to a dialog. A worker sitting on a dialog,
+which is where a `down` is usually aimed, refuses it as written. The subsection below
+explains why and when to add `--force`.
 
 **The occupant line is not belt-and-braces on top of the empty check — it catches the
 opposite failure.** `[ -n "$REF" ]` fires when the surface is *gone*. The dangerous
@@ -549,6 +562,75 @@ fall back to its own default" — reached through a different command. **Every
 
 One `send-key` per `Bash` call — the auto-mode classifier denies the compound form
 and sometimes the single form too; the single form succeeds on retry.
+
+### A worker waiting on a dialog refuses keys — `--force` is how you answer it
+
+**cmux refuses keystrokes into a surface whose agent is waiting on a question or
+dialog, and the refusal sends nothing at all.** Measured 2026-11-30 on cmux 0.65.2
+against a probe worker that the registry reported as `waiting` / `input needed`, with an
+`AskUserQuestion` open and `❯` on `1. ALPHA`:
+
+```
+$ cmux send-key --surface surface:1000010083 enter
+Error: send-key: surface:1000010083 is waiting on a question or dialog, so nothing was sent. Retry once it is answered, or pass --force to send anyway.
+rc=1
+```
+
+`pageup` got the same refusal, and so did `cmux send` of text, as `Error: send: …`.
+That is the text that goes into a dialog's `Type something.` row. Both commands document
+the override: `send-key --force` is *"Send even into an open dialog"*, and `send --force`
+is *"Send even over a draft or into an open dialog"*. The same run, with `--force` on
+every key, moved `❯` from `1. ALPHA` to `2. BRAVO` with `down` and answered with `enter`.
+The worker replied `BRAVO`. Plain keys to the same worker's **idle** prompt worked
+without the flag: `send "/context"`, then `send-key enter`, ran `/context`, and
+`pageup`/`pagedown` returned `OK`.
+
+So every block in this section that answers a dialog fails on cmux 0.65.2 without the
+flag, at exactly the moment the keys matter. Since the refusal sends nothing, a supervisor
+that does not read the exit status sees what looks like a worker ignoring its answer.
+
+**`--force` is the deliberate-answer path. Pass it only after the screen read has shown
+you the dialog and the row that carries `❯`.** It does not replace any part of the gate
+above. The empty-ref check and the occupant check run first, exactly as before, and
+`SKILL.md`'s "Answer a blocked worker" still decides *which* keys to send. The flag only
+tells cmux that you meant them:
+
+```bash
+S="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/hosts/cmux-surface.py"
+OC="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/occupant.py"
+WS="$CMUX_WORKSPACE_ID"; [ -n "$WS" ] || { echo "no workspace" >&2; exit 1; }
+CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+REF=$(python3 "$S" "$l1" ref)
+[ -n "$REF" ] || { echo "that worker's surface is gone; not sending keys" >&2; exit 1; }
+python3 "$OC" "$(python3 "$S" "$l1" tty)" "$LEDGER" "$NAME" || exit 1
+cmux send-key --workspace "$WS" --surface "$REF" --force down
+```
+
+Each key of the answer is its own call with its own preamble: `down`/`up` to reach the
+row, a re-read to confirm that `❯` moved, then `--force enter`. Text for a `Type
+something.` row goes through `cmux send --force` in the same way. Two cases come up:
+
+| what you are about to send | the surface is waiting on a dialog | it is not |
+| --- | --- | --- |
+| `down`, `up`, `enter`, `esc`, text, which select or answer something | `--force`, **after** the screen read showed the dialog and the `❯` row | no flag |
+| `pageup`, `pagedown`, which select nothing | `--force`. The registry's `waiting` and the refusal are enough, because the dialog may be the thing scrolled out of view (§5) | no flag |
+
+**Never add `--force` to a key for a surface that is not waiting.** There, the refusal
+is the one guard that does not depend on you. If a key you sent without the flag comes
+back refused, the surface is in a state you did not read. The worker may have opened a
+dialog since your last read, or the locator may now point somewhere else. Re-read the
+screen and decide again; never retry with `--force` added. The same applies to `cmux
+send` delivering new work: its `--force` also types *over a draft*, which is text a
+human was typing into that box.
+
+**The absence of a refusal does not prove there is no dialog.** On 2026-11-30, the same
+afternoon, the folder-trust gate before a worker registered took plain keys. cmux's
+check knows about the agent's own questions, not about every screen `claude` draws. The
+screen read decides; the refusal is a backstop.
+
+`SKILL.md` describes this override without naming a command, and `hosts/herdr.md`
+documents no such refusal. Everything here was measured 2026-11-30, on cmux 0.65.2 only.
 
 **Navigation keys are keystrokes and take this whole gate too.** `pageup` and `pagedown`
 answer nothing and select nothing, but they are sent down the same channel to the same
@@ -625,8 +707,19 @@ reg=$(python3 "$O" "$LEDGER" "$name" status)
 [ "$(python3 "$S" "$l1" id)" != "$CMUX_SURFACE_ID" ] || { echo "that is MY surface" >&2; exit 1; }
 python3 "$OC" "$(python3 "$S" "$l1" tty)" "$LEDGER" "$name" || {
   echo "somebody else is working in that tab now; leaving it open" >&2; exit 1; }
-cmux close-surface --workspace "$WS" --surface "$ref"
+cmux close-surface --workspace "$WS" --surface "$ref" --force
 ```
+
+- **`--force` is there because cmux 0.65.2 refuses to close a tab whose `claude` is still
+  running**, which is every worker the user has not `/exit`ed:
+  `Error: confirmation_required: Surface has a running process; retry with force=true`,
+  exit 1. Measured 2026-11-30. After the worker `/exit`ed and left a bare shell, the
+  plain close went through. `close-surface --help` lists it as *"Close even when a live
+  process would be killed"*. Killing the worker is what this close always did, and the
+  user confirmed it when they accepted the offer. The flag restores that behaviour and
+  adds nothing to it. What makes it safe is the line above it: the occupant check
+  refuses a tab where a `claude` this run did not start is running. Never pass the flag
+  to a tab that check has not just passed.
 
 - **An empty `ref` alone does not mean "the user closed it", and reading it that way
   is how a leaked slot gets reported as a clean finish.** `cmux-surface.py` walks the

@@ -1670,6 +1670,11 @@ cmux send-key --workspace "$CMUX_WORKSPACE_ID" --surface "<SURF>" enter
 herdr pane send-keys "$L1" enter
 ```
 
+A trust gate on a worker that has not registered yet took plain keys on 2026-11-30, so
+this line carries no `--force`. If cmux refuses it with `is waiting on a question or
+dialog`, re-read the screen before anything else, and add the flag only for the gate the
+read shows (`hosts/cmux.md` §6).
+
 If it does not, send one `down`, **re-read the screen and confirm the `❯` actually
 moved**, and only then `enter` — which is exactly what the 2026-09-07 run did. What is
 forbidden is the memorised `down`-then-`enter` sent without that second read: on the
@@ -2586,9 +2591,16 @@ insists — a permission dialog's second option is not always harmless:
 With `❯` confirmed on option 1 by the read you just did — not assumed:
 
 ```bash
-cmux send-key --workspace "$CMUX_WORKSPACE_ID" --surface "<NAME2's ref>" enter
+cmux send-key --workspace "$CMUX_WORKSPACE_ID" --surface "<NAME2's ref>" --force enter
 herdr agent send-keys "<NAME2>" enter
 ```
+
+**`--force` on the cmux line is required, and it must come after the read.** cmux 0.65.2
+refuses every key into a surface that is waiting on a question or dialog. It answers
+`is waiting on a question or dialog, so nothing was sent`, exits 1, and types nothing,
+so without the flag this clear fails and 11b never gets a clean start. Measured
+2026-11-30. `hosts/cmux.md` §6 has the rule. The flag is for a dialog the screen has just
+shown you; it is not a habit for every key in this suite.
 
 Let that turn finish, then ask for the other kind of block:
 
@@ -2644,8 +2656,13 @@ Then kill it, **with the watcher still armed**. On herdr the ledger holds the wo
 `hosts/herdr.md` §9 warns about, since the shortened form raises `KeyError`:
 
 ```bash
-cmux close-surface --workspace "$CMUX_WORKSPACE_ID" --surface "<NAME2's ref>"
+cmux close-surface --workspace "$CMUX_WORKSPACE_ID" --surface "<NAME2's ref>" --force
 ```
+
+On cmux 0.65.2 the close needs `--force` while the worker's `claude` is still running.
+Without it you get `confirmation_required: Surface has a running process`, the worker
+stays alive, and no `GONE` ever comes, which looks like a deaf watcher. See
+`hosts/cmux.md` §7.
 
 ```bash
 TAB=$(herdr pane get "<NAME2's pane>" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["pane"]["tab_id"])')
@@ -3116,7 +3133,8 @@ done < "$LEDGER"
    the caller's own slot under either host's variable.
 
    Then close one at a time — `cmux close-surface --workspace "$CMUX_WORKSPACE_ID"
-   --surface "<ref>"`, or `herdr tab close "<tab>"` for the tab you created.
+   --surface "<ref>" --force` (since cmux 0.65.2 the flag is needed whenever the worker's
+   `claude` is still running; see `hosts/cmux.md` §7), or `herdr tab close "<tab>"` for the tab you created.
 
 3. **Confirm each close by re-resolving, never by the echo.**
 

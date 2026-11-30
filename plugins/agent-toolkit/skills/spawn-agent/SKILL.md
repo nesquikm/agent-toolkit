@@ -1654,6 +1654,21 @@ key — at which point it arrived appended to the tool result. So `success` mean
 *handed to the session*, never *read by Claude*. A supervisor that answers `ASK`
 with a message will sit forever watching a worker that has already been told.
 
+**A host may refuse the answer itself.** One host now refuses keystrokes into a session
+that is waiting on a question or dialog. It sends nothing, exits non-zero, and names an
+override flag. Measured 2026-11-30: `enter`, `down`, a page key and dialog text were all
+refused until the override was passed, and with it every key landed. Plain keys to the
+same worker's idle prompt needed nothing. So the override is how you answer a blocked
+worker on that host, and the rules are the ones this section already gives. Pass it only
+after the screen read has shown you the dialog and the row that carries `❯`. Keep the
+empty-slot and occupant guards in front of it, exactly as before. Never pass it to a
+worker that is not waiting: there the refusal is the one guard that does not depend on
+you, and a refusal you did not expect means the screen has changed since you read it.
+Re-read the screen; do not retry with the override. A refusal that never comes proves
+nothing either: a pre-registration gate took plain keys that same day. Your host file
+names the flag and which keys need it. If your host file mentions no such refusal, then
+none has been measured on that host.
+
 Send keystroke calls **one per `Bash` call**, not bundled into a script. Observed
 repeatedly on 2026-08-09: the auto-mode classifier denies the compound form and
 sometimes the single form too. The single form succeeds on retry; a denied
