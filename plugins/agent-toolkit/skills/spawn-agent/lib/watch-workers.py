@@ -624,9 +624,9 @@ def status_mark(rec):
     return v
 
 
-def open_questions(records):
+def open_questions(records, dead=frozenset()):
     """(id of the oldest unanswered AskUserQuestion, every AskUserQuestion id this
-    turn in the order asked).
+    turn in the order asked, every one of them still unanswered).
 
     The OLDEST, not the newest: parallel calls are shown one at a time in the
     order they were made, so the oldest open call is the dialog on screen, and
@@ -640,10 +640,15 @@ def open_questions(records):
     new turn, and resetting on it would erase the very call on screen. That was
     the first version of this rule, and it lost the second call of a pair.
 
-    The rule cannot also clear a call orphaned by a killed session, and it does
-    not need to: across 954 AskUserQuestion calls in this machine's transcripts
-    on 2026-12-01, one had no `tool_result`, and it was the last record of a
-    session that was never resumed. Interrupts write a result like any answer.
+    The rule cannot also clear a call orphaned by a killed session — it reads
+    exactly like a call still open — so `dead` does: the ids the watcher saw
+    still unanswered when the worker was idle, which no dialog can be (see
+    main). They are dropped as if never made, so an orphan in a continued
+    session degrades to no evidence instead of pinning the open id and hiding
+    every later question behind it. Rare — across 954 AskUserQuestion calls in
+    this machine's transcripts on 2026-12-01 one had no `tool_result`, the last
+    record of a session never resumed; interrupts write a result like any
+    answer — but pinned is worse than unknown, so it is handled.
     A record marked `isMeta` is context the CLI injected and starts nothing.
     Sub-agent records are skipped for the reason final_assistant_text gives.
     """
@@ -675,25 +680,28 @@ def open_questions(records):
             calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
             last_was_call = bool(calls)
             for b in calls:
+                if b.get("id") in dead:
+                    continue
                 if b.get("id") and b.get("id") not in answered:
                     pending.add(b["id"])
                 if b.get("name") == "AskUserQuestion" and b.get("id"):
                     asked.append(b["id"])
-    head = next((q for q in asked if q not in answered), None)
-    return head, tuple(asked)
+    still = tuple(q for q in asked if q not in answered)
+    return (still[0] if still else None), tuple(asked), still
 
 
-# transcript path -> ((size, mtime_ns), open question id). One entry per worker
-# ever asked about, so it stays as small as the run.
+# transcript path -> ((size, mtime_ns, dead ids), open_questions result). One
+# entry per worker ever read, so it stays as small as the run.
 _OPEN_CACHE = {}
 
 
-def open_question(source):
-    """(open AskUserQuestion id, ids asked this turn) for a worker in `ask`, or
-    (None, ()) for no evidence.
+def open_question(source, dead=frozenset()):
+    """open_questions() for a worker's transcript, or (None, (), ()) for no
+    evidence. `dead` is passed straight through.
 
-    Read on every poll while a worker is in `ask` and on no other — the one
-    place this file reads a transcript outside a transition, bounded by how many
+    Read on every poll while a worker is in `ask`, and once when it is first
+    seen idle — the one place this file reads a transcript outside a turn-end
+    transition, bounded by how many
     workers are waiting on a human at once — and skipped outright while the file's
     size and mtime are unchanged, which is the normal state of a waiting worker.
 
@@ -705,18 +713,18 @@ def open_question(source):
     try:
         path = transcript_path(*source) if source else None
         if not path:
-            return None, ()
+            return None, (), ()
         st = os.stat(path)
-        key = (st.st_size, st.st_mtime_ns)
+        key = (st.st_size, st.st_mtime_ns, frozenset(dead))
         hit = _OPEN_CACHE.get(path)
         if hit and hit[0] == key:
             return hit[1]
         records, _ = tail_records(path, TAIL_BYTES[0])
-        found = open_questions(records)
+        found = open_questions(records, dead)
         _OPEN_CACHE[path] = (key, found)
         return found
     except Exception:
-        return None, ()
+        return None, (), ()
 
 
 def snapshot(names, paths):
@@ -923,6 +931,10 @@ def main():
     # Kept across non-blocked states on purpose — `qid` is compared against the
     # NEXT question to tell a stale transcript from a new call.
     waits = {}
+    # name -> AskUserQuestion ids found unanswered while that worker was idle.
+    # Kept through GONE on purpose: a session resumed under the same name
+    # continues the same transcript, orphan and all, and ids never repeat.
+    dead_asks = {}
     misses = {}
     paths = {}  # registry file -> its name, so a torn read is still attributable
     # A watcher that matches nothing *would* print nothing forever, which is
@@ -963,7 +975,16 @@ def main():
             misses.pop(name, None)
             was = seen.get(name)
             mark = marks.get(name)
-            qid, asked = open_question(sources.get(name)) if state == "ask" else (None, ())
+            if state == "idle" and was != "idle":
+                # Idle means no dialog is open, so any AskUserQuestion still
+                # unanswered now is an orphan (a killed turn, a crash) and can
+                # never be the question on screen. Record it once per entry
+                # into idle; open_questions drops it from then on.
+                dead = dead_asks.setdefault(name, set())
+                dead.update(open_question(sources.get(name), dead)[2])
+            qid, asked = None, ()
+            if state == "ask":
+                qid, asked, _ = open_question(sources.get(name), dead_asks.get(name, ()))
             if was == state:
                 blocked = state in ("ask", "attn")
                 if not blocked or not new_wait(waits, name, state, mark, qid, asked):

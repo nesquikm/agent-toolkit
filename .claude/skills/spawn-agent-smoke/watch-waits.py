@@ -224,5 +224,28 @@ r.reg("waiting", "input needed", 14002); hold()
 r.tx_line(result("d1")); r.reg("busy", mark=14003); hold(); r.reg("idle", mark=14004); hold()
 check("D same call, mark moved -> one ASK", r.finish(), [ASK, DONE])
 
+# F1. An orphaned call (never answered: a killed turn) in a continued session
+#     must not pin the open id. A new turn's pair still gets two ASK.
+r = Rig()
+r.reg("busy", mark=15000); hold()
+r.tx_line(prompt("first")); r.tx_line(use("dead", "never answered?")); hold()
+r.reg("idle", mark=15001); hold()
+r.tx_line(prompt("second")); r.reg("busy", mark=15002); hold()
+r.tx_line(use("n1", "n1?")); r.tx_line(use("n2", "n2?")); r.reg("waiting", "input needed", 15003); hold()
+r.tx_line(result("n1")); hold()
+r.tx_line(result("n2")); r.reg("busy", mark=15004); hold(); r.reg("idle", mark=15005); hold()
+check("F1 orphan, then a pair -> two ASK", r.finish(), [DONE, ASK, ASK, DONE])
+
+# F2. The same orphan, then two sequential questions with the busy leg unseen.
+r = Rig()
+r.reg("busy", mark=16000); hold()
+r.tx_line(prompt("first")); r.tx_line(use("dead", "never answered?")); hold()
+r.reg("idle", mark=16001); hold()
+r.tx_line(prompt("second")); r.reg("busy", mark=16002); hold()
+r.tx_line(use("s1", "s1?")); r.reg("waiting", "input needed", 16003); hold()
+r.tx_line(result("s1")); r.tx_line(use("s2", "s2?")); r.reg("waiting", "input needed", 16005); hold()
+r.tx_line(result("s2")); r.reg("busy", mark=16006); hold(); r.reg("idle", mark=16007); hold()
+check("F2 orphan, then two sequential, leg unseen -> two ASK", r.finish(), [DONE, ASK, ASK, DONE])
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

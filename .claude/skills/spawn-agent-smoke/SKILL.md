@@ -3107,14 +3107,14 @@ default poll interval of 2000 ms.
 ### 11g. A second question is a second `ASK` — *synthetic*
 
 **Synthetic, hermetic and needing no worker, for the reasons 11d and 11e give.** The
-harness is a file beside this one rather than a heredoc, because it is fourteen cases long:
+harness is a file beside this one rather than a heredoc, because it is sixteen cases long:
 
 ```bash
 W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-waits.py" "$W"
 ```
 
-PASS on **exit 0** and fourteen `PASS` lines ending in `FAILURES: 0`. Each case prints its own
+PASS on **exit 0** and sixteen `PASS` lines ending in `FAILURES: 0`. Each case prints its own
 expected and actual lines when it fails, so a FAIL names itself.
 
 What it guards is the defect found on 2026-11-30: a worker answering one
@@ -3151,18 +3151,27 @@ mid-dialog was read as a new turn and erased the open calls; a prompt now starts
 only after the last one ended. **D**: the registry rewriting one wait under the same open
 call gave a second `ASK`; in `ask` the open call now outranks the mark.
 
+**F1** and **F2** came from the re-check, and they are the price of fixing B. Once a
+mid-dialog text record no longer resets the turn, a call orphaned by a killed turn is
+never cleared either, and in a continued session it stays "open" ahead of every later
+call — pinning the open id, so the next questions were lost (F1, a pair; F2, two in a
+row with the busy leg unseen). Idle is the one state in which no dialog can be open, so
+any call still unanswered when the watcher sees a worker go idle is now recorded as dead
+for that worker and ignored. The orphan degrades to no evidence.
+
 The remaining six cases hold the guarantees the fix must not cost: a stale wait read for
 fifteen polls is one line (3), a transcript that lags the registry does not turn one
 question into two (4), a torn read mid-wait is held (5), a record with neither field
 behaves exactly as before (7), a finished turn's questions do not leak into the next (8),
 and a transcript of garbage degrades to the registry rather than killing the watcher (9).
-Case 8 asserts a turn that ended normally, not one killed mid-dialog and followed straight
-by a prompt: across 954 `AskUserQuestion` calls in this machine's transcripts on
-2026-12-01, one had no result, and nothing followed it.
+Case 8 asserts a turn that ended normally; F1 is the killed one. The orphan is rare —
+across 954 `AskUserQuestion` calls in this machine's transcripts on 2026-12-01, one had
+no result, and nothing followed it — but a pinned id is worse than no evidence.
 
-**Run it against v0.12.2's watcher and it fails ten of the fourteen** — 1, 2, 4, 6, 8, 9,
-10, A, A2 and B, each printing one `ASK` or `ATTN` where two are owed. Against the second
-version of this fix it fails exactly A, A2, B and D. That contrast is the check.
+**Run it against v0.12.2's watcher and it fails twelve of the sixteen** — 1, 2, 4, 6, 8,
+9, 10, A, A2, B, F1 and F2, each printing one `ASK` or `ATTN` where two are owed. Against
+the second version of this fix it fails exactly A, A2, B and D, and against the third
+exactly F1 and F2. That contrast is the check.
 
 ## 12. Teardown, and proof that nothing leaked
 
