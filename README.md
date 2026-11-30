@@ -103,7 +103,7 @@ The bump is not cosmetic: Claude Code serves a `github`-sourced plugin from a ca
 
 See [`CHANGELOG.md`](./CHANGELOG.md) for the full release history.
 
-Latest: **v0.12.1 — "Gauge"** (thirteen fixes to instruments that reported success without measuring anything — an input-box probe that called every healthy worker busy and the check that certified it, a teardown that verified none of the two files it deleted while a stranded sidecar armed the SendMessage guard machine-wide, fences that spent variables no shell had bound, and an ownership stop that went silently inert whenever this session could not resolve itself; smoke-tested green on cmux at a8848d8, herdr unexercised)
+Latest: **v0.12.2 — "Knock"** (cmux 0.65.2 started refusing keys into a waiting dialog and closes of a live tab; --force is now the deliberate answer behind the screen read, and a close forces only a tab provably running this run's worker — plus a release ceremony that asks once per act)
 
 <!-- The line above is rewritten by /release and is matched by an anchored regex.
      Keep it on its own line and keep the closing paren last — text after that

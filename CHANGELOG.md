@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > **Update discipline:** this file must be updated on every version bump. `/release` does it for you; see `## Releasing` and `## Release Files` in `CLAUDE.md` for what it rewrites.
 
+## [0.12.2] — 2026-11-30 — "Knock"
+
+cmux 0.65.2 learned to say no. It refuses `send` and `send-key` into a surface whose agent is waiting on a question or dialog, and refuses `close-surface` on a tab with a live process, and in both cases it sends nothing and exits 1. That broke every documented path for answering a blocked worker at exactly the moment the keys matter, and it broke teardown of every worker the user had not `/exit`ed. The release is named for the answer: knock first, and only force the door you can prove is yours. Every claim below was measured live on cmux 0.65.2 against probe workers, including a permission prompt, an `AskUserQuestion`, a forced close of a running worker, and a refused close of a tab running `sleep 600`. herdr documents no such refusal and is unchanged.
+
+### Fixed
+
+- **Answering a blocked worker works again on cmux 0.65.2.** `--force` is now the deliberate-answer path for `send-key` and `send`. It is passed only after the screen read has shown the dialog and the row that carries `❯`, and only behind the existing empty-ref and occupant guards. It is never added to a surface that is not waiting, where the refusal is the one guard that does not depend on the supervisor, and a refusal there means re-read, never retry with the flag. `SKILL.md` states this host-agnostically, and `hosts/cmux.md` §6 names the flag and the keys.
+- **Page keys reach a dialog that has scrolled out of view.** `pageup` and `pagedown` select nothing, so they take `--force` on the registry's `waiting` alone, through a new worked fence that checks `owned.py` reports `waiting` before sending. They are the one stated exception to "never retry a refusal with `--force`".
+- **Teardown closes a running worker without killing whatever replaced one.** The close now goes out plain first. Only on `confirmation_required` does it retry with `--force`, and only when the running process is provably the worker: the pid `owned.py` answers, or the row's pinned pid when `owned.py` says nothing is live, must be a `claude` on that tab's own tty. Its hard stops (3, 4, 5) end the block with the tab open. A tab whose worker exited and where the user then started vim, a dev server or a build passes the occupant check, which looks only for a `claude`. Forcing that close unconditionally would have killed the user's process, which is exactly what cmux's refusal exists to prevent.
+- **A refused `cmux send` to an idle worker is read as a non-empty box**, meaning a human draft, ghost text or a queued message. The fix is `SKILL.md`'s emptiness proof, never `--force`, which types over the draft.
+- **`/release` asks once per act.** Step 4 used to take three actions on one yes, the last of which opened a pull request. It now covers apply-and-commit only. Step 6 asks its own question before the push and `gh pr create`, and the merge is a third question.
+
+### Changed
+
+- **Three more fences check `$WS` before using it**: both §6 slash-command blocks and the §7 close, as §5 already did.
+- **The smoke suite's teardown defers to §7 instead of a bare `close-surface --force`**, and check 11b records the dialog refusal as measured against both a permission prompt and an `AskUserQuestion`.
+
 ## [0.12.1] — 2026-09-16 — "Gauge"
 
 Thirteen fixes to instruments that reported success without measuring anything. The release is named for what every one of them turned out to be: a gauge reading off its own scale. An emptiness probe that called a healthy worker busy on every real screen — and the smoke check written to prove it, which ran a copy of the probe rather than the shipped one and used fixtures only the broken version could satisfy. A teardown step titled "confirm nothing of yours is left" that checked neither of the two files it had just deleted. Fences a supervisor is told to run verbatim, spending variables no shell had bound, where an empty capture reads as an *answer* to every caller in the plugin. An ownership hard stop that went quietly inert whenever this session could not resolve itself.
