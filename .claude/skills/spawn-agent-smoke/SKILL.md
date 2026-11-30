@@ -2439,7 +2439,7 @@ a live worker cannot be talked into fire as well.
 **11a to 11c run before teardown and use their own worker.** Before, because every line
 they produce comes from the run's watcher and teardown stops it. Their own worker,
 because 11c deliberately kills one, and killing the worker checks 7–10 rest on would
-destroy their evidence. **11d, 11e and 11f need none of it** — all three are synthetic harnesses
+destroy their evidence. **11d to 11g need none of it** — all four are synthetic harnesses
 against `watch-workers.py`, hermetic through a fake `HOME`, and may be run at any point,
 including after teardown.
 
@@ -3103,6 +3103,53 @@ is what answers it.
 **Cost, since it now globs several profiles per poll:** measured across both real
 profiles on this machine, 28 registry files, a full sweep takes **0.30 ms** against a
 default poll interval of 2000 ms.
+
+### 11g. A second question is a second `ASK` — *synthetic*
+
+**Synthetic, hermetic and needing no worker, for the reasons 11d and 11e give.** The
+harness is a file beside this one rather than a heredoc, because it is ten cases long:
+
+```bash
+W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-waits.py" "$W"
+```
+
+PASS on **exit 0** and ten `PASS` lines ending in `FAILURES: 0`. Each case prints its own
+expected and actual lines when it fails, so a FAIL names itself.
+
+What it guards is the defect found on 2026-11-30: a worker answering one
+`AskUserQuestion` and raising another while the watcher printed nothing, so the user
+saw the open question before the supervisor did. 11b proves a live `ASK` fires; it cannot
+prove the *second* one does, because whether a 2 s poll catches it is a matter of phase.
+Two shapes, both measured live against a probe worker with its registry sampled at 0.2 s
+beside the watcher:
+
+- **The busy leg is shorter than a poll** (cases 1, 6). Answer one question and let the
+  worker ask the next with nothing between, and `busy` lasts 1.94 s to 2.7 s; answer the
+  first of a parallel pair quickly and it is 0.38 s. Unseen, ask → ask compares equal.
+  The watcher now treats a moved `statusUpdatedAt` inside a blocked state as a new wait.
+- **There is no leg at all** (case 2). Two `AskUserQuestion` calls in one message,
+  answered at a human pace, were **one** registry wait — one `waiting`, one
+  `statusUpdatedAt`, across both dialogs. The probe asked 10 questions and v0.12.2
+  reported 8; the two it lost are invisible to the record. The watcher now reads, while a
+  worker is in `ask`, the oldest unanswered `AskUserQuestion` in its transcript, and a
+  change there is a new question.
+
+Case 10 is the live run that caught the fix's own first version. The registry's `waiting`
+reached disk before the call's `tool_use` did, so the first `ASK` went out with no
+question id; the id filled in one poll later and was taken for a late copy of the
+same question, which is right, but the version that did that never spent the absorb,
+so it also swallowed the second call of the pair. One miss in nine, found only because
+the run included a parallel pair at the very first question.
+
+The other seven cases hold the guarantees the fix must not cost: a stale wait read for
+fifteen polls is one line (3), a transcript that lags the registry does not turn one
+question into two (4), a torn read mid-wait is held (5), a record with neither field
+behaves exactly as before (7), a question orphaned by a killed turn does not mask the
+next (8), and a transcript of garbage degrades to the registry rather than killing the
+watcher (9). **Run it against v0.12.2's watcher and it fails seven of the ten** — 1, 2,
+4, 6, 8, 9 and 10, each printing one `ASK` or `ATTN` where two are owed. That contrast is the
+check.
 
 ## 12. Teardown, and proof that nothing leaked
 

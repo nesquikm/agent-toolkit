@@ -195,6 +195,12 @@ Three properties of it are load-bearing:
   worker as healthy forever — **always check the pid** (`os.kill(pid, 0)`).
   `claude agents --json` does that check for you and drops the row; the files do
   not, and the watcher below is built on the files.
+- **`statusUpdatedAt` moves on every status write, and only the state string
+  comparison needs it.** Measured 2026-11-30 on CLI 2.1.332: each new wait carried a
+  new value, and `updatedAt` equalled it in 89 of 90 sampled records (the 90th was the
+  first write, before any status existed). It is what tells a *second* wait from the
+  first one read again when the `status` string is the same both times — see `ASK`
+  under the watcher's signals. A record without it is simply compared on its state.
 - **No `messagingSocketPath` means not messageable.** Sessions started before
   v2.1.224 register without one; they show up in `claude agents --json` and can
   never be sent to. Measured: 8 sessions in the registry, 1 reachable.
@@ -1301,6 +1307,28 @@ are worker signals** — one named worker, one state change:
   the thing a peer message may not carry.
 - `ASK <name>` — **suspended** on an `AskUserQuestion`. Not an ending, and no
   `DONE` follows until someone answers it.
+  **Every new question is its own `ASK`, including one raised the instant you answer
+  the last.** Until 2026-11-30 that was not true, and a user saw a waiting question
+  before the supervisor did. The watcher compared state strings, and a second question
+  reads `ask` exactly like the first, in two measured ways. The busy leg between two
+  questions can be shorter than the 2 s poll — 1.94 s to 2.7 s back to back, 0.38 s
+  between parallel calls — so no read lands in it. Or there is no leg at all: two
+  `AskUserQuestion` calls in one message, answered at a human pace, are **one**
+  registry wait with one `statusUpdatedAt` across both dialogs. A probe asked 10
+  questions and the old watcher reported 8. So inside a blocked state the watcher now
+  also reports when `statusUpdatedAt` moves, and while a worker is in `ask` it reads
+  the oldest unanswered `AskUserQuestion` from the transcript, which changes the moment
+  the second dialog replaces the first. A wait it has already reported is never
+  reported again, however often it is read, and a record or transcript that cannot be
+  read costs only that extra evidence.
+  **One `AskUserQuestion` carrying several questions is one `ASK`**, because it is one
+  dialog. Its tabs and its Submit page change nothing in the registry or the
+  transcript until it is submitted, so read the screen for how many pages are left.
+  **An `ASK` for a worker whose screen already shows it working is a line that was in
+  flight, not a lagging registry.** In 18 of 18 keyed answers that led to work, the
+  record had left `waiting` before the `send-key` call even returned; what lags is the line, by up to one poll plus its
+  delivery to you, and a question answered inside that window still gets its `ASK`.
+  Read the screen before answering, as "Answer a blocked worker" already says.
 - `ATTN <name>` — suspended on anything else a human must clear: a permission
   prompt, a plan approval, a held peer message, a Claude Code dialog. Not an
   ending either.
@@ -1534,6 +1562,13 @@ Three things the filter already handles. Do not "simplify" them away:
   fabricate a `DONE` for every worker already sitting there.
 - **`GONE` only for a worker seen alive at least once**, so a ledger row written
   before its `claude` has registered is not reported dead a second later.
+- **A blocked state is keyed by its wait, not only by its name.** A moved
+  `statusUpdatedAt`, or in `ask` a different open question in the transcript, is a new
+  `ASK` or `ATTN`; the same values read again are silence. `idle` → `idle` with a moved
+  mark is deliberately *not* reported: a turn that ran unseen and an overlay that
+  opened and closed look the same there, and `DONE` and `CLEAR` would make opposite
+  claims about it. That leg remains a sampled transition, as the print-only reply
+  above already warns.
 
 **Confirm the watcher is still alive before you send the task.** An armed
 `Monitor` can die within the minute — observed exit 144, roughly 60 s in, with no
