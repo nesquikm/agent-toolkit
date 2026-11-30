@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 > **Update discipline:** this file must be updated on every version bump. `/release` does it for you; see `## Releasing` and `## Release Files` in `CLAUDE.md` for what it rewrites.
 
+## [0.12.3] — 2026-12-01 — "Encore"
+
+A supervisor's watcher printed `ASK` once for a worker and then stayed silent through its next `AskUserQuestion`, and the user noticed the waiting question before the supervisor did. The watcher compared state strings, and a second question reads `ask` exactly like the first. The release is named for the fix: a question asked again gets its own call. Every number below was measured live on 2026-11-30 against a probe worker on cmux, with its registry sampled at 0.2 s beside the watcher's own 2 s poll. The final run raised 11 questions, including a three-call parallel batch, and got 11 `ASK` lines, each once.
+
+### Fixed
+
+- **A second question raised behind a short busy leg is a second `ASK`.** Between back-to-back questions the worker sat in `busy` for 1.94 s to 2.7 s, and between parallel calls answered quickly for 0.38 s. Any leg no poll landed in read as ask → ask and printed nothing. Inside a blocked state the watcher now treats a moved `statusUpdatedAt` as a new wait, and the same value read again stays silent.
+- **The second of two parallel `AskUserQuestion` calls is reported, though the registry never says so.** Calls issued in one message and answered at a human pace are one registry wait, with one `statusUpdatedAt` from the first dialog until the last is answered. v0.12.2 reported 8 of 10 questions in that run. While a worker is in `ask`, the watcher now reads the oldest unanswered call from its transcript (cached on size and mtime), and a change there is a new question.
+- **Each wait is reported exactly once.** A transcript that lags the registry absorbs exactly one late id, the first call asked after the one already reported. A plain-text record arriving mid-dialog no longer ends the turn. In `ask` the same open call outranks a moved mark. A call orphaned by a killed turn is recorded as dead once the worker is seen idle, so it cannot pin the open id. A missing field, a torn read or a garbage transcript falls back to the old behaviour, never to a crash, and `DONE`, `GATE`, `CLEAR` and the unknown-`waitingFor` collapse are unchanged.
+- **A registry `sessionId` must be a uuid before it is joined into a transcript path.**
+- **New smoke check 11g** drives the watcher through 16 hermetic cases (`.claude/skills/spawn-agent-smoke/watch-waits.py`). v0.12.2 fails 12 of them, and each earlier draft of this fix fails the cases written against it. `SKILL.md`'s registry section and its `ASK` bullet now carry the measurements, including that a stale-looking `ASK` is a line in flight: in 18 of 18 keyed answers the record had left `waiting` before `send-key` returned.
+
 ## [0.12.2] — 2026-11-30 — "Knock"
 
 cmux 0.65.2 learned to say no. It refuses `send` and `send-key` into a surface whose agent is waiting on a question or dialog, and refuses `close-surface` on a tab with a live process, and in both cases it sends nothing and exits 1. That broke every documented path for answering a blocked worker at exactly the moment the keys matter, and it broke teardown of every worker the user had not `/exit`ed. The release is named for the answer: knock first, and only force the door you can prove is yours. Every claim below was measured live on cmux 0.65.2 against probe workers, including a permission prompt, an `AskUserQuestion`, a forced close of a running worker, and a refused close of a tab running `sleep 600`. herdr documents no such refusal and is unchanged.
