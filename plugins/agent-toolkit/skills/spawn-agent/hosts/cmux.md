@@ -483,7 +483,8 @@ cmux send-key --workspace "$WS" --surface "$REF" --force pageup
 
 `pagedown` back is the same block with `--force pagedown` as its last line, and it
 re-checks `waiting` too. If the worker has since been answered and gone back to work,
-the check fails, and the plain `pagedown` from the fence above is the right one.
+the check fails, and the first fence above, with `pagedown` as its last line, is the
+right one.
 
 **The case this closes is the one the transcript cannot.** A long queued peer message
 pushes an **open dialog** off the top of the viewport, and the screen read then shows
@@ -739,8 +740,12 @@ python3 "$OC" "$tty" "$LEDGER" "$name" || {
 out=$(cmux close-surface --workspace "$WS" --surface "$ref" 2>&1) && { echo "$out"; exit 0; }
 case "$out" in *confirmation_required*) ;; *) echo "$out" >&2; exit 1 ;; esac
 # Refused because something is running. Force only if that something is OUR worker.
-pid=$(python3 "$O" "$LEDGER" "$name" pid) ||
-  pid=$(awk -F'\t' -v n="$name" -v k=1 -v c=6 '$k==n {print $c}' "$LEDGER")
+pid=$(python3 "$O" "$LEDGER" "$name" pid); orc=$?
+case "$orc" in
+  0) ;;
+  1) pid=$(awk -F'\t' -v n="$name" -v k=1 -v c=6 '$k==n {print $c}' "$LEDGER") ;;
+  *) echo "$name: owned.py exit $orc (its reason is above) -- leaving $ref open" >&2; exit 1 ;;
+esac
 case "$pid" in ''|*[!0-9]*) pid= ;; esac
 [ -n "$pid" ] && ps -ww -t "$tty" -o pid=,command= |
   awk -v p="$pid" -v k=1 -v j=2 '$k==p && $j ~ /(^|\/)claude[^\/]*$/ {f=1} END {exit !f}' || {
@@ -759,11 +764,13 @@ cmux close-surface --workspace "$WS" --surface "$ref" --force
   passes that tab, because it looks only for a `claude`, and there is none. The refusal
   is the only thing standing between this close and the user's process. So the retry
   with `--force` (*"Close even when a live process would be killed"*) goes out only when
-  the process is positively ours: `owned.py` answers a pid for the row, or the row's
-  pinned pid is the fallback, and that pid is a `claude` on this very tty. Anything else
-  — no pid, a pid on another tty, a pid that is not `claude` — leaves the tab open and
-  reports it with cmux's own message. A plain close of a bare shell, after the worker
-  `/exit`ed, needs no flag and gets none. Measured 2026-11-30 by running this block:
+  the process is positively ours: `owned.py` answers a pid for the row (exit 0), or,
+  only when it answers exit 1 (nothing live), the row's pinned pid is the fallback. Its
+  hard stops (3, 4, 5) end the block with the tab open. Either way, that pid must be a
+  `claude` on this very tty. Anything else — no pid, a pid on another tty, a pid that
+  is not `claude` — leaves the tab open and reports it with cmux's own message. A plain
+  close of a bare shell, after the worker `/exit`ed, needs no flag and gets none.
+  Measured 2026-11-30 by running this block:
   against a live worker sitting on a permission prompt it got `confirmation_required`,
   proved the pid, forced, and the worker exited. Against a tab running `sleep 600` it
   got the same refusal and left the tab, both with the row unpinned and with the

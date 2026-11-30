@@ -2601,8 +2601,9 @@ refuses every key into a surface that is waiting on a question or dialog. It ans
 so without the flag this clear fails and 11b never gets a clean start. Measured
 2026-11-30 against both kinds of block: an `AskUserQuestion`, and a permission prompt
 for `touch` (registry `waiting` / `permission prompt`, `❯ 1. Yes`), where a plain
-`enter` came back with that refusal and rc 1. `hosts/cmux.md` §6 has the rule. The flag is for a dialog the screen has just
-shown you; it is not a habit for every key in this suite.
+`enter` came back with that refusal and rc 1. `hosts/cmux.md` §6 has the rule. The flag
+is for a dialog the screen has just shown you; it is not a habit for every key in this
+suite.
 
 Let that turn finish, then ask for the other kind of block:
 
