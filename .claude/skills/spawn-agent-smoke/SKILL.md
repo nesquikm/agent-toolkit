@@ -2599,7 +2599,9 @@ herdr agent send-keys "<NAME2>" enter
 refuses every key into a surface that is waiting on a question or dialog. It answers
 `is waiting on a question or dialog, so nothing was sent`, exits 1, and types nothing,
 so without the flag this clear fails and 11b never gets a clean start. Measured
-2026-11-30. `hosts/cmux.md` §6 has the rule. The flag is for a dialog the screen has just
+2026-11-30 against both kinds of block: an `AskUserQuestion`, and a permission prompt
+for `touch` (registry `waiting` / `permission prompt`, `❯ 1. Yes`), where a plain
+`enter` came back with that refusal and rc 1. `hosts/cmux.md` §6 has the rule. The flag is for a dialog the screen has just
 shown you; it is not a habit for every key in this suite.
 
 Let that turn finish, then ask for the other kind of block:
@@ -3132,9 +3134,13 @@ done < "$LEDGER"
    stays as it is — it is already the cross-host-aware guard in this block, refusing
    the caller's own slot under either host's variable.
 
-   Then close one at a time — `cmux close-surface --workspace "$CMUX_WORKSPACE_ID"
-   --surface "<ref>" --force` (since cmux 0.65.2 the flag is needed whenever the worker's
-   `claude` is still running; see `hosts/cmux.md` §7), or `herdr tab close "<tab>"` for the tab you created.
+   Then close one at a time — on cmux with `hosts/cmux.md` §7's block, or `herdr tab
+   close "<tab>"` for the tab you created. Do not shortcut §7 to a bare
+   `close-surface … --force`: since cmux 0.65.2 the plain close comes back
+   `confirmation_required` whenever anything is running in the tab, and §7 retries with
+   `--force` only once the running process is proven to be your worker's `claude` on
+   that tty. A refusal it cannot prove away means the tab holds something else. Leave
+   it, and report it as a FAIL of this run.
 
 3. **Confirm each close by re-resolving, never by the echo.**
 

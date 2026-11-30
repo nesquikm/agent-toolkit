@@ -463,7 +463,27 @@ cmux 0.65.2 answers `is waiting on a question or dialog, so nothing was sent` an
 `send-key … --force pageup` and `send-key … --force pagedown`. Both select nothing, so
 the registry's `waiting` is enough to justify the flag, even before the screen has shown
 the dialog. Usually the dialog is precisely what is scrolled out of view. §6 has the
-rule, including why the flag stays off for a surface that is not waiting.
+rule, including why the flag stays off for a surface that is not waiting. The condition
+is checked, not assumed:
+
+```bash
+S="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/hosts/cmux-surface.py"
+OC="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/occupant.py"
+O="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/owned.py"
+WS="$CMUX_WORKSPACE_ID"; [ -n "$WS" ] || { echo "no workspace" >&2; exit 1; }
+CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+REF=$(python3 "$S" "$l1" ref)
+[ -n "$REF" ] || { echo "that worker's surface is gone; not sending keys" >&2; exit 1; }
+python3 "$OC" "$(python3 "$S" "$l1" tty)" "$LEDGER" "$NAME" || exit 1
+reg=$(python3 "$O" "$LEDGER" "$NAME" status)
+[ "$reg" = "waiting" ] || { echo "registry says '$reg', not waiting -- no --force; send plain" >&2; exit 1; }
+cmux send-key --workspace "$WS" --surface "$REF" --force pageup
+```
+
+`pagedown` back is the same block with `--force pagedown` as its last line, and it
+re-checks `waiting` too. If the worker has since been answered and gone back to work,
+the check fails, and the plain `pagedown` from the fence above is the right one.
 
 **The case this closes is the one the transcript cannot.** A long queued peer message
 pushes an **open dialog** off the top of the viewport, and the screen read then shows
@@ -576,6 +596,9 @@ Error: send-key: surface:1000010083 is waiting on a question or dialog, so nothi
 rc=1
 ```
 
+A permission prompt behaves the same way: the registry reported `waiting` /
+`permission prompt` with `❯ 1. Yes` on a `touch`, and a plain `enter` was refused with
+that message and rc 1. Measured 2026-11-30, too.
 `pageup` got the same refusal, and so did `cmux send` of text, as `Error: send: …`.
 That is the text that goes into a dialog's `Type something.` row. Both commands document
 the override: `send-key --force` is *"Send even into an open dialog"*, and `send --force`
@@ -614,7 +637,7 @@ something.` row goes through `cmux send --force` in the same way. Two cases come
 | what you are about to send | the surface is waiting on a dialog | it is not |
 | --- | --- | --- |
 | `down`, `up`, `enter`, `esc`, text, which select or answer something | `--force`, **after** the screen read showed the dialog and the `❯` row | no flag |
-| `pageup`, `pagedown`, which select nothing | `--force`. The registry's `waiting` and the refusal are enough, because the dialog may be the thing scrolled out of view (§5) | no flag |
+| `pageup`, `pagedown`, which select nothing | `--force`, once `owned.py` reports `waiting`. That registry state is the license, because the dialog may be the thing scrolled out of view (§5). The page keys are the one exception to "never retry a refusal with `--force`" | no flag |
 
 **Never add `--force` to a key for a surface that is not waiting.** There, the refusal
 is the one guard that does not depend on you. If a key you sent without the flag comes
@@ -643,7 +666,7 @@ For a slash command, text then Enter, as two calls:
 ```bash
 S="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/hosts/cmux-surface.py"
 OC="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/occupant.py"
-WS="$CMUX_WORKSPACE_ID"
+WS="$CMUX_WORKSPACE_ID"; [ -n "$WS" ] || { echo "no workspace" >&2; exit 1; }
 CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
 LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
 REF=$(python3 "$S" "$l1" ref)
@@ -654,7 +677,7 @@ cmux send --workspace "$WS" --surface "$REF" "/spec-write <what to write up>"
 ```bash
 S="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/hosts/cmux-surface.py"
 OC="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/occupant.py"
-WS="$CMUX_WORKSPACE_ID"
+WS="$CMUX_WORKSPACE_ID"; [ -n "$WS" ] || { echo "no workspace" >&2; exit 1; }
 CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
 LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
 REF=$(python3 "$S" "$l1" ref)
@@ -662,6 +685,11 @@ REF=$(python3 "$S" "$l1" ref)
 python3 "$OC" "$(python3 "$S" "$l1" tty)" "$LEDGER" "$NAME" || exit 1
 cmux send-key --workspace "$WS" --surface "$REF" enter
 ```
+
+**A refused `cmux send` to an idle worker means the box is not empty**: a human's
+draft, ghost text, or a queued message is sitting in it. Go back to `SKILL.md`'s proof
+that the input box is empty before sending, and never add `--force` here. That flag
+types over the draft.
 
 **The second block repeats all eight lines, and until 2026-09-16 it repeated none of
 them.** It is a separate `Bash` call by requirement — one `send-key` per call — so
@@ -692,7 +720,7 @@ classes.
 S="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/hosts/cmux-surface.py"
 OC="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/occupant.py"
 O="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/owned.py"
-WS="$CMUX_WORKSPACE_ID"
+WS="$CMUX_WORKSPACE_ID"; [ -n "$WS" ] || { echo "no workspace" >&2; exit 1; }
 CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || { echo "no surface id" >&2; exit 1; }
 LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
 [ -f "$S" ] && [ -f "$O" ] || {
@@ -705,21 +733,45 @@ reg=$(python3 "$O" "$LEDGER" "$name" status)
   exit 1; }
 [ -n "$ref" ] || { echo "already gone; closing nothing" >&2; exit 0; }
 [ "$(python3 "$S" "$l1" id)" != "$CMUX_SURFACE_ID" ] || { echo "that is MY surface" >&2; exit 1; }
-python3 "$OC" "$(python3 "$S" "$l1" tty)" "$LEDGER" "$name" || {
+tty=$(python3 "$S" "$l1" tty)
+python3 "$OC" "$tty" "$LEDGER" "$name" || {
   echo "somebody else is working in that tab now; leaving it open" >&2; exit 1; }
+out=$(cmux close-surface --workspace "$WS" --surface "$ref" 2>&1) && { echo "$out"; exit 0; }
+case "$out" in *confirmation_required*) ;; *) echo "$out" >&2; exit 1 ;; esac
+# Refused because something is running. Force only if that something is OUR worker.
+pid=$(python3 "$O" "$LEDGER" "$name" pid) ||
+  pid=$(awk -F'\t' -v n="$name" -v k=1 -v c=6 '$k==n {print $c}' "$LEDGER")
+case "$pid" in ''|*[!0-9]*) pid= ;; esac
+[ -n "$pid" ] && ps -ww -t "$tty" -o pid=,command= |
+  awk -v p="$pid" -v k=1 -v j=2 '$k==p && $j ~ /(^|\/)claude[^\/]*$/ {f=1} END {exit !f}' || {
+  echo "$name: $ref is running something that is not our worker -- leaving it open: $out" >&2
+  exit 1; }
 cmux close-surface --workspace "$WS" --surface "$ref" --force
 ```
 
-- **`--force` is there because cmux 0.65.2 refuses to close a tab whose `claude` is still
-  running**, which is every worker the user has not `/exit`ed:
+- **The close goes out plain first, and `--force` is a retry earned only by proof of
+  ownership.** cmux 0.65.2 refuses to close a tab with a live process in it:
   `Error: confirmation_required: Surface has a running process; retry with force=true`,
-  exit 1. Measured 2026-11-30. After the worker `/exit`ed and left a bare shell, the
-  plain close went through. `close-surface --help` lists it as *"Close even when a live
-  process would be killed"*. Killing the worker is what this close always did, and the
-  user confirmed it when they accepted the offer. The flag restores that behaviour and
-  adds nothing to it. What makes it safe is the line above it: the occupant check
-  refuses a tab where a `claude` this run did not start is running. Never pass the flag
-  to a tab that check has not just passed.
+  exit 1. Measured 2026-11-30. That covers every worker the user has not `/exit`ed,
+  where killing the worker is what this close always did and what the user accepted
+  with the offer. But it also covers a tab whose worker exited and where the user then
+  started vim, a dev server or a build in the shell left behind. The occupant check
+  passes that tab, because it looks only for a `claude`, and there is none. The refusal
+  is the only thing standing between this close and the user's process. So the retry
+  with `--force` (*"Close even when a live process would be killed"*) goes out only when
+  the process is positively ours: `owned.py` answers a pid for the row, or the row's
+  pinned pid is the fallback, and that pid is a `claude` on this very tty. Anything else
+  — no pid, a pid on another tty, a pid that is not `claude` — leaves the tab open and
+  reports it with cmux's own message. A plain close of a bare shell, after the worker
+  `/exit`ed, needs no flag and gets none. Measured 2026-11-30 by running this block:
+  against a live worker sitting on a permission prompt it got `confirmation_required`,
+  proved the pid, forced, and the worker exited. Against a tab running `sleep 600` it
+  got the same refusal and left the tab, both with the row unpinned and with the
+  `sleep` pid pinned into it.
+- **A worker still behind the folder-trust gate fails that proof**, since it has not
+  registered and its row has no pin yet. That is a tab to report, not one to kill: its
+  `claude` has the minted id in its argv, and the user can answer or close it in one
+  keystroke.
 
 - **An empty `ref` alone does not mean "the user closed it", and reading it that way
   is how a leaked slot gets reported as a clean finish.** `cmux-surface.py` walks the
