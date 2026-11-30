@@ -1564,7 +1564,9 @@ Three things the filter already handles. Do not "simplify" them away:
   before its `claude` has registered is not reported dead a second later.
 - **A blocked state is keyed by its wait, not only by its name.** A moved
   `statusUpdatedAt`, or in `ask` a different open question in the transcript, is a new
-  `ASK` or `ATTN`; the same values read again are silence. `idle` → `idle` with a moved
+  `ASK` or `ATTN`; the same values read again are silence. In `ask` the open call
+  outranks the mark: the same call still open is the same question, even if the
+  registry rewrites its wait. `idle` → `idle` with a moved
   mark is deliberately *not* reported: a turn that ran unseen and an overlay that
   opened and closed look the same there, and `DONE` and `CLEAR` would make opposite
   claims about it. That leg remains a sampled transition, as the print-only reply

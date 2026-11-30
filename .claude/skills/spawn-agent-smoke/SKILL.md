@@ -3107,14 +3107,14 @@ default poll interval of 2000 ms.
 ### 11g. A second question is a second `ASK` — *synthetic*
 
 **Synthetic, hermetic and needing no worker, for the reasons 11d and 11e give.** The
-harness is a file beside this one rather than a heredoc, because it is ten cases long:
+harness is a file beside this one rather than a heredoc, because it is fourteen cases long:
 
 ```bash
 W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-waits.py" "$W"
 ```
 
-PASS on **exit 0** and ten `PASS` lines ending in `FAILURES: 0`. Each case prints its own
+PASS on **exit 0** and fourteen `PASS` lines ending in `FAILURES: 0`. Each case prints its own
 expected and actual lines when it fails, so a FAIL names itself.
 
 What it guards is the defect found on 2026-11-30: a worker answering one
@@ -3142,14 +3142,27 @@ same question, which is right, but the version that did that never spent the abs
 so it also swallowed the second call of the pair. One miss in nine, found only because
 the run included a parallel pair at the very first question.
 
-The other seven cases hold the guarantees the fix must not cost: a stale wait read for
+Cases A, A2, B and D came from review of the second version, and each is a silent miss
+or a double report it still had. **A** and **A2**: the transcript catches up with the
+pair *and* the first answer before the next poll, so the call on screen is already the
+second one, and absorbing "whatever id shows up next" swallowed it. Only the first call
+asked after the covered one may now be absorbed. **B**: a plain-text record landing
+mid-dialog was read as a new turn and erased the open calls; a prompt now starts a turn
+only after the last one ended. **D**: the registry rewriting one wait under the same open
+call gave a second `ASK`; in `ask` the open call now outranks the mark.
+
+The remaining six cases hold the guarantees the fix must not cost: a stale wait read for
 fifteen polls is one line (3), a transcript that lags the registry does not turn one
 question into two (4), a torn read mid-wait is held (5), a record with neither field
-behaves exactly as before (7), a question orphaned by a killed turn does not mask the
-next (8), and a transcript of garbage degrades to the registry rather than killing the
-watcher (9). **Run it against v0.12.2's watcher and it fails seven of the ten** — 1, 2,
-4, 6, 8, 9 and 10, each printing one `ASK` or `ATTN` where two are owed. That contrast is the
-check.
+behaves exactly as before (7), a finished turn's questions do not leak into the next (8),
+and a transcript of garbage degrades to the registry rather than killing the watcher (9).
+Case 8 asserts a turn that ended normally, not one killed mid-dialog and followed straight
+by a prompt: across 954 `AskUserQuestion` calls in this machine's transcripts on
+2026-12-01, one had no result, and nothing followed it.
+
+**Run it against v0.12.2's watcher and it fails ten of the fourteen** — 1, 2, 4, 6, 8, 9,
+10, A, A2 and B, each printing one `ASK` or `ATTN` where two are owed. Against the second
+version of this fix it fails exactly A, A2, B and D. That contrast is the check.
 
 ## 12. Teardown, and proof that nothing leaked
 

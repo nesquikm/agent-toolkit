@@ -394,8 +394,16 @@ def read_record(path):
     return (None, True) if alive(pid) else (None, False)
 
 
+# A session id is joined into a filesystem path below, and it comes out of a
+# registry record any local process can write. Anything that is not a uuid is
+# refused rather than joined, so `../` cannot walk the path anywhere.
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
 def transcript_path(config_dir, cwd, session_id):
     if not config_dir or not cwd or not session_id:
+        return None
+    if not isinstance(session_id, str) or not UUID.fullmatch(session_id):
         return None
     esc = "".join(c if c in SAFE else "-" for c in cwd)
     return os.path.join(config_dir, "projects", esc, session_id + ".jsonl")
@@ -616,26 +624,33 @@ def status_mark(rec):
     return v
 
 
-def oldest_open_question(records):
-    """The id of the first AskUserQuestion call in this turn with no answer yet.
+def open_questions(records):
+    """(id of the oldest unanswered AskUserQuestion, every AskUserQuestion id this
+    turn in the order asked).
 
-    The FIRST, not the last: parallel calls are shown one at a time in the order
-    they were made, so the oldest open call is the dialog on screen, and it is
-    the one that changes when an answer lands while the rest of the batch waits.
+    The OLDEST, not the newest: parallel calls are shown one at a time in the
+    order they were made, so the oldest open call is the dialog on screen, and
+    it is the one that changes when an answer lands while the rest wait. The
+    full order rides along for new_wait, which needs "the call after this one".
 
-    "In this turn" because an AskUserQuestion that never gets a result — a turn
-    killed mid-dialog — would otherwise stay oldest forever and mask every later
-    question. A genuine prompt (a user record that is not just tool results)
-    starts a new turn, and anything still open before it is dropped. A record
-    marked `isMeta` is context the CLI injected, not a prompt, and starts nothing.
+    "This turn": a prompt starts a new turn and drops whatever was asked before
+    it — but only a prompt that follows a turn's END, meaning nothing is pending
+    or the last thing the session said was not a tool call. A text record that
+    lands while calls are still open (a message arriving mid-dialog) is not a
+    new turn, and resetting on it would erase the very call on screen. That was
+    the first version of this rule, and it lost the second call of a pair.
+
+    The rule cannot also clear a call orphaned by a killed session, and it does
+    not need to: across 954 AskUserQuestion calls in this machine's transcripts
+    on 2026-12-01, one had no `tool_result`, and it was the last record of a
+    session that was never resumed. Interrupts write a result like any answer.
+    A record marked `isMeta` is context the CLI injected and starts nothing.
     Sub-agent records are skipped for the reason final_assistant_text gives.
-
-    The reset errs one way only: a text record landing mid-turn drops what was
-    pending, and the result is None — no evidence, the registry alone — never a
-    question that is not there.
     """
     asked = []
     answered = set()
+    pending = set()  # every tool call this turn still without a result
+    last_was_call = False
     for rec in records:
         if rec.get("isSidechain"):
             continue
@@ -643,29 +658,29 @@ def oldest_open_question(records):
         if not isinstance(msg, dict):
             continue
         content = msg.get("content")
-        if rec.get("type") == "user":
+        kind = rec.get("type")
+        if kind == "user":
             blocks = content if isinstance(content, list) else []
             results = [
                 b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"
             ]
-            if not results and content and not rec.get("isMeta"):
-                asked, answered = [], set()  # a new turn; nothing before it is pending
+            if not results:
+                if content and not rec.get("isMeta") and (not pending or not last_was_call):
+                    asked, answered, pending = [], set(), set()
                 continue
             for b in results:
                 answered.add(b.get("tool_use_id"))
-        elif rec.get("type") == "assistant" and isinstance(content, list):
-            for b in content:
-                if (
-                    isinstance(b, dict)
-                    and b.get("type") == "tool_use"
-                    and b.get("name") == "AskUserQuestion"
-                    and b.get("id")
-                ):
+                pending.discard(b.get("tool_use_id"))
+        elif kind == "assistant" and isinstance(content, list):
+            calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+            last_was_call = bool(calls)
+            for b in calls:
+                if b.get("id") and b.get("id") not in answered:
+                    pending.add(b["id"])
+                if b.get("name") == "AskUserQuestion" and b.get("id"):
                     asked.append(b["id"])
-    for qid in asked:
-        if qid not in answered:
-            return qid
-    return None
+    head = next((q for q in asked if q not in answered), None)
+    return head, tuple(asked)
 
 
 # transcript path -> ((size, mtime_ns), open question id). One entry per worker
@@ -674,7 +689,8 @@ _OPEN_CACHE = {}
 
 
 def open_question(source):
-    """The open AskUserQuestion id for a worker in `ask`, or None for no evidence.
+    """(open AskUserQuestion id, ids asked this turn) for a worker in `ask`, or
+    (None, ()) for no evidence.
 
     Read on every poll while a worker is in `ask` and on no other — the one
     place this file reads a transcript outside a transition, bounded by how many
@@ -689,18 +705,18 @@ def open_question(source):
     try:
         path = transcript_path(*source) if source else None
         if not path:
-            return None
+            return None, ()
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns)
         hit = _OPEN_CACHE.get(path)
         if hit and hit[0] == key:
             return hit[1]
         records, _ = tail_records(path, TAIL_BYTES[0])
-        qid = oldest_open_question(records)
-        _OPEN_CACHE[path] = (key, qid)
-        return qid
+        found = open_questions(records)
+        _OPEN_CACHE[path] = (key, found)
+        return found
     except Exception:
-        return None
+        return None, ()
 
 
 def snapshot(names, paths):
@@ -795,7 +811,7 @@ def snapshot(names, paths):
     return out, torn, fresh, notes, sources, marks
 
 
-def new_wait(waits, name, mark, qid):
+def new_wait(waits, name, state, mark, qid, asked):
     """Is this blocked worker, in the same state as last poll, on a NEW wait?
 
     Yes when the registry has written its status since the last report (the
@@ -803,36 +819,52 @@ def new_wait(waits, name, mark, qid):
     id moved). Each needs both sides known: a missing field is no evidence, never
     a change, so a CLI that writes neither behaves exactly as before.
 
+    In `ask`, the open id outranks the mark when both are known: the same call
+    still open is the same question, so a mark that moves under it is the
+    registry rewriting one wait, not a second one.
+
     One exception, `absorb`, and it exists to keep "exactly once" true. A report
     made on the mark alone, while the transcript still showed the previous
     question or nothing, will see the open id appear or move a poll later — the
-    same question, arriving late. That first id is recorded, not reported, and
-    the absorb is spent on it: the id after THAT is a new question.
+    same question, arriving late. Live, not insurance: the records' timestamps
+    put each `tool_use` 12 ms to 36 ms ahead of the registry's `waiting` (39 of
+    39), but the file is not written in timestamp order, and on 2026-11-30 a poll
+    landed in the gap.
 
-    This is a live path, not insurance. The records' own timestamps put each
-    `tool_use` 12 ms to 36 ms ahead of the registry's `waiting` (39 of 39), but
-    the file is not written in timestamp order, and on 2026-11-30 a poll landed
-    in the gap: the ASK went out with no id, the id filled in one poll later,
-    and an earlier version of this function, which filled it in without
-    spending the absorb, swallowed the second call of the parallel pair behind
-    it. Smoke check 11g case 10 is that sequence.
+    What may be absorbed is exactly ONE id: the first call asked after the one
+    the last report covered — the question that report was about. If that call
+    has already been answered and a later one is open, the later one is a new
+    question, however quickly it arrived. Absorbing "whatever id shows up next"
+    instead, as the first two versions did, swallowed the second call of a pair
+    whenever the first was answered before the transcript caught up (11g cases
+    10, A and A2).
 
     Otherwise this only fills in what the last report lacked, quietly.
     """
     w = waits.setdefault(name, {"mark": None, "qid": None, "absorb": False})
-    mark_moved = mark is not None and w["mark"] is not None and mark != w["mark"]
-    qid_moved = qid is not None and w["qid"] is not None and qid != w["qid"]
-    if qid_moved and w["absorb"] and not mark_moved:
+    same_call = state == "ask" and qid is not None and qid == w["qid"]
+    mark_moved = (
+        mark is not None and w["mark"] is not None and mark != w["mark"] and not same_call
+    )
+    if w["absorb"] and qid is not None and not mark_moved and qid != w["qid"]:
+        prev = w["qid"]
+        k = asked.index(prev) + 1 if prev in asked else 0
+        late = asked[k] if k < len(asked) else None
+        if qid != late:
+            return True  # the late call is answered already; this one is new
         w["qid"], w["absorb"] = qid, False
+        if w["mark"] is None:
+            w["mark"] = mark
         return False
+    qid_moved = qid is not None and w["qid"] is not None and qid != w["qid"]
     if mark_moved or qid_moved:
         return True
     if w["mark"] is None and mark is not None:
         w["mark"] = mark
+    if w["mark"] is not None and mark is not None and same_call:
+        w["mark"] = mark  # the registry rewrote this same wait; follow it
     if w["qid"] is None and qid is not None:
-        # The id the last report could not see. If that report was waiting to
-        # absorb a late id, this is it, so the absorb is spent here too.
-        w["qid"], w["absorb"] = qid, False
+        w["qid"] = qid
     return False
 
 
@@ -931,9 +963,10 @@ def main():
             misses.pop(name, None)
             was = seen.get(name)
             mark = marks.get(name)
-            qid = open_question(sources.get(name)) if state == "ask" else None
+            qid, asked = open_question(sources.get(name)) if state == "ask" else (None, ())
             if was == state:
-                if state not in ("ask", "attn") or not new_wait(waits, name, mark, qid):
+                blocked = state in ("ask", "attn")
+                if not blocked or not new_wait(waits, name, state, mark, qid, asked):
                     continue
                 was = None  # a new wait: report it exactly like a first sighting
             # A worker already blocked when first seen still needs a human, so

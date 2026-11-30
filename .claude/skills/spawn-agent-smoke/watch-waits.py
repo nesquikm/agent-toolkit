@@ -9,7 +9,7 @@ poll over a registry record and a transcript, and must print exactly its lines.
 The shapes are the ones measured live on 2026-11-30 (see SKILL.md 11g): a busy
 leg between two questions that no poll lands in, and two parallel
 AskUserQuestion calls that the registry records as ONE wait. Exit 0 only if
-every case passes; v0.12.2 of the watcher fails seven of the ten.
+every case passes.
 """
 import json
 import os
@@ -153,15 +153,17 @@ r.reg("waiting", "input needed"); hold()
 r.reg("busy"); hold(); r.reg("idle"); hold()
 check("7 no mark, no transcript -> old behaviour", r.finish(), [ASK, DONE])
 
-# 8. An orphaned question from a killed turn must not mask the next one.
+# 8. A finished turn's questions do not leak into the next turn.
 r = Rig()
 r.reg("busy", mark=8000); hold()
-r.tx_line(prompt("first")); r.tx_line(use("dead", "never answered?")); hold()
-r.reg("idle", mark=8001); hold()
-r.tx_line(prompt("second")); r.reg("busy", mark=8002); hold()
-r.tx_line(use("n1", "n1?")); r.tx_line(use("n2", "n2?")); r.reg("waiting", "input needed", 8003); hold()
+r.tx_line(prompt("first")); r.tx_line(use("old", "old?")); r.reg("waiting", "input needed", 8001); hold()
+r.tx_line(result("old")); r.reg("busy", mark=8002); hold()
+r.tx_line(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}))
+r.reg("idle", mark=8003); hold()
+r.tx_line(prompt("second")); r.reg("busy", mark=8004); hold()
+r.tx_line(use("n1", "n1?")); r.tx_line(use("n2", "n2?")); r.reg("waiting", "input needed", 8005); hold()
 r.tx_line(result("n1")); hold()
-check("8 orphan from an older turn ignored", r.finish(), [DONE, ASK, ASK])
+check("8 new turn, new pair -> ASK per question", r.finish(), [ASK, DONE, ASK, ASK])
 
 # 9. A transcript that is garbage: degrades to the mark, never kills the watcher.
 r = Rig()
@@ -185,6 +187,42 @@ r.tx_line(use("x1", "x1?")); r.tx_line(use("x2", "x2?")); hold()
 r.tx_line(result("x1")); hold()
 r.tx_line(result("x2")); r.reg("busy", mark=10002); hold(); r.reg("idle", mark=10003); hold()
 check("10 registry before transcript, then a parallel pair -> two ASK", r.finish(), [ASK, ASK, DONE])
+
+# A. The registry's wait lands first (ASK with no id); before the next poll the
+#    transcript gains a whole parallel pair AND the first answer. The open call
+#    is then x2 -- a new question, not the late id of the first ASK.
+r = Rig()
+r.reg("busy", mark=11000); hold()
+r.tx_line(prompt("go")); r.reg("waiting", "input needed", 11001); hold()
+r.tx_line(use("x1", "x1?")); r.tx_line(use("x2", "x2?")); r.tx_line(result("x1")); hold()
+r.tx_line(result("x2")); r.reg("busy", mark=11002); hold(); r.reg("idle", mark=11003); hold()
+check("A late transcript already past the first call -> two ASK", r.finish(), [ASK, ASK, DONE])
+
+# A2. The same, with an earlier question in the same turn already covered.
+r = Rig()
+r.reg("busy", mark=12000); hold()
+r.tx_line(prompt("go")); r.tx_line(use("q0", "q0?")); r.reg("waiting", "input needed", 12001); hold()
+r.tx_line(result("q0")); r.reg("waiting", "input needed", 12003); hold()
+r.tx_line(use("x1", "x1?")); r.tx_line(use("x2", "x2?")); r.tx_line(result("x1")); hold()
+r.tx_line(result("x2")); r.reg("busy", mark=12004); hold(); r.reg("idle", mark=12005); hold()
+check("A2 same, after an earlier question -> three ASK", r.finish(), [ASK, ASK, ASK, DONE])
+
+# B. A plain-text user record mid-dialog (a message arriving) is not a new turn.
+r = Rig()
+r.reg("busy", mark=13000); hold()
+r.tx_line(prompt("go")); r.tx_line(use("b1", "b1?")); r.tx_line(use("b2", "b2?"))
+r.reg("waiting", "input needed", 13001); hold()
+r.tx_line(prompt("a message from somewhere")); r.tx_line(result("b1")); hold()
+r.tx_line(result("b2")); r.reg("busy", mark=13002); hold(); r.reg("idle", mark=13003); hold()
+check("B text record mid-dialog -> still two ASK", r.finish(), [ASK, ASK, DONE])
+
+# D. The registry rewrites the same wait under the same open call: one ASK.
+r = Rig()
+r.reg("busy", mark=14000); hold()
+r.tx_line(prompt("go")); r.tx_line(use("d1", "d1?")); r.reg("waiting", "input needed", 14001); hold()
+r.reg("waiting", "input needed", 14002); hold()
+r.tx_line(result("d1")); r.reg("busy", mark=14003); hold(); r.reg("idle", mark=14004); hold()
+check("D same call, mark moved -> one ASK", r.finish(), [ASK, DONE])
 
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
