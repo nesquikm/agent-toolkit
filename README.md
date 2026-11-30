@@ -103,7 +103,7 @@ The bump is not cosmetic: Claude Code serves a `github`-sourced plugin from a ca
 
 See [`CHANGELOG.md`](./CHANGELOG.md) for the full release history.
 
-Latest: **v0.12.2 — "Knock"** (cmux 0.65.2 started refusing keys into a waiting dialog and closes of a live tab; --force is now the deliberate answer behind the screen read, and a close forces only a tab provably running this run's worker — plus a release ceremony that asks once per act)
+Latest: **v0.12.3 — "Encore"** (the watcher now reports every new AskUserQuestion exactly once, including one raised behind a busy leg shorter than its poll and the second of parallel calls the registry records as one wait)
 
 <!-- The line above is rewritten by /release and is matched by an anchored regex.
      Keep it on its own line and keep the closing paren last — text after that
