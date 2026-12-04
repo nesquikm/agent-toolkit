@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Watch this run's workers in Claude Code's peer registry.
 
-Usage: watch-workers.py <ledger.tsv> [poll_seconds]
+Usage: watch-workers.py <ledger.tsv> [poll_seconds] [--remind S] [--remind-max S]
 
 The ledger's first column is a worker's session name (`claude -n <name>`). It is
 re-read every poll, so workers spawned after the watcher is armed are picked up
@@ -16,12 +16,25 @@ blocked worker, one per new wait even when the state string has not changed:
 
   ASK   <name>  suspended on AskUserQuestion — will not resolve without a human.
                 Once per question: a second one raised behind the first is a
-                second ASK, however briefly the worker was busy in between.
+                second ASK, however briefly the worker was busy in between —
+                and the SAME question seen again after a busy flicker is not.
+                When the transcript already shows the call, the line ends
+                `-- "<the question, trimmed and redacted>"`.
   ATTN  <name>  suspended on anything else a human must clear: a permission
                 prompt, a plan approval, a held peer message, a Claude Code
                 dialog — likewise. Also the default for a `waitingFor` this
                 file does not recognise, and the line then carries that
-                literal value so the next new one documents itself.
+                literal value so the next new one documents itself. On a
+                permission prompt it may end `-- pending <Tool>`: tool NAMES
+                only, never arguments.
+  STILL ASK  <name> <age>   the same wait, still open — a reminder, never a new
+  STILL ATTN <name> <age>   event. First after --remind seconds (default 120),
+                then at doubling intervals capped at --remind-max (default
+                600), for as long as the worker stays blocked; --remind 0
+                turns reminders off. It carries the same suffix as the line it
+                repeats, so a hint the transcript had not written yet when the
+                ASK went out arrives here. `^ASK` / `^ATTN` filters do not
+                match it, by design.
   DONE  <name>  went from working to idle, so a turn ended
   GATE  <name>  the same transition, but the last thing the worker said puts
                 something to a human — a question, or a request phrased as a
@@ -59,7 +72,30 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import peer  # noqa: E402
 import time
 
-USAGE = "usage: watch-workers.py <ledger.tsv> [poll_seconds]"
+USAGE = (
+    "usage: watch-workers.py <ledger.tsv> [poll_seconds] "
+    "[--remind SECONDS] [--remind-max SECONDS]"
+)
+
+# --- a wait nobody answered ----------------------------------------------------
+#
+# Every line above is printed once, on the transition. Measured 2026-12-04: an
+# orchestrator got its ASK, read the worker's screen while the worker was still
+# drawing the end of its previous step, judged the line stale, and the question
+# that appeared seconds later sat unanswered until a human noticed. Nothing was
+# wrong with the line; it was simply the only one. So a wait that is still open
+# is said again — as `STILL ...`, a distinct line, so a filter written for the
+# event never mistakes a reminder for a second question.
+#
+# Doubling, not constant: a worker parked for an hour on a session-limit dialog
+# would otherwise be thirty lines of noise. Capped, never silent: the cap is the
+# promise that a forgotten question keeps surfacing for as long as it is open.
+REMIND = 120.0
+REMIND_MAX = 600.0
+
+# How much of a question rides in an ASK line, and how much tool name in an ATTN.
+HINT = 120
+TOOL_HINT = 80
 
 # How long a watcher may match nothing before it says so. Not zero: the ledger
 # row is written *before* its worker is launched, so "no match yet" is the
@@ -522,6 +558,114 @@ def excerpt(line):
     return clean if len(clean) <= EXCERPT else clean[: EXCERPT - 3].rstrip() + "..."
 
 
+# --- what an ASK may say about its question -----------------------------------
+#
+# The hint is the worker's own words, about to become a line in somebody else's
+# chat, so it is treated as hostile on three counts: terminal control (an escape
+# sequence would be replayed into whatever renders the notification), secrets (a
+# question quoting a token would publish it to every reader of the stream), and
+# size. Escape sequences go first and whole — `isprintable` alone drops the ESC
+# and leaves `[31m` behind. Redaction runs BEFORE the trim, because a trim that
+# cuts a token in half can leave a prefix too short for any pattern to know.
+#
+# The patterns are a deny-list and therefore incomplete by construction; what
+# makes that acceptable is that the alternative is the line the watcher printed
+# before this existed, which said nothing at all. Err toward redacting: a hint
+# with `[redacted]` in it still tells a supervisor which question is open.
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+SECRETS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
+    # Vendor-prefixed tokens: OpenAI/Anthropic, GitHub, GitLab, Slack, AWS, Google.
+    re.compile(r"\b(?:sk|pk|rk)[-_](?:live|test|ant|proj)?[-_]?[A-Za-z0-9_-]{12,}"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,})"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
+    # A JWT: three base64url segments, the first a JSON header.
+    re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"),
+    # Credentials in a URL.
+    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
+]
+# `password=hunter2`, `token: abc`, `Authorization: Bearer abc` — keep the key,
+# drop the value, so the hint still says what kind of thing was asked about.
+SECRET_KV = re.compile(
+    r"(?i)\b((?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key|auth(?:orization)?|bearer|cookie|session[_-]?id|credentials?)"
+    r"\s*[:=]\s*|bearer\s+)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+# Any long unbroken run of token characters that looks generated: upper case,
+# lower case AND digits together (base64, most vendor keys), or more hex than a
+# git sha holds. `/` is not a token character here, so a path is judged segment
+# by segment and a long branch or file name in plain kebab case survives — the
+# things a question honestly quotes. A uuid survives too. What this misses — an
+# all-lowercase key with no label in front of it — is the deny-list's known gap.
+LONG_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
+UUID_RUN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _long_run(m):
+    s = m.group(0)
+    if UUID_RUN.fullmatch(s):
+        return s
+    generated = (
+        re.search(r"[A-Z]", s) and re.search(r"[a-z]", s) and re.search(r"[0-9]", s)
+    ) or re.fullmatch(r"[0-9a-fA-F]{41,}", s)
+    return "[redacted]" if generated else s
+
+
+def redact(text):
+    for pat in SECRETS:
+        text = pat.sub("[redacted]", text)
+    text = SECRET_KV.sub(lambda m: m.group(1) + "[redacted]", text)
+    return LONG_RUN.sub(_long_run, text)
+
+
+def safe_hint(text, limit=HINT):
+    """Worker-written text, made fit to ride in a notification line. Or None."""
+    if not isinstance(text, str):
+        return None
+    text = ANSI.sub(" ", text)
+    text = "".join(c if c.isprintable() else " " for c in text)
+    text = " ".join(redact(text).split())
+    if not text:
+        return None
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def question_hint(inp):
+    """The first question of an AskUserQuestion call's input, or None.
+
+    One call can carry several questions as tabs of one dialog — still one ASK,
+    so the hint names the first and counts the rest rather than choosing among
+    them. Never raises: the input is whatever the worker wrote.
+    """
+    if not isinstance(inp, dict):
+        return None
+    qs = inp.get("questions")
+    if not isinstance(qs, list):
+        return None
+    qs = [q for q in qs if isinstance(q, dict) and isinstance(q.get("question"), str)]
+    if not qs:
+        return None
+    more = f" (+{len(qs) - 1} more)" if len(qs) > 1 else ""
+    first = safe_hint(qs[0]["question"], HINT - len(more))
+    return first + more if first else None
+
+
+# A tool name is all an ATTN may carry: arguments can hold anything, and a
+# permission prompt is exactly where a command with a credential in it appears.
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def tool_hint(names):
+    names = [n for n in names if isinstance(n, str) and TOOL_NAME.fullmatch(n)]
+    if not names:
+        return None
+    hint = "pending " + ", ".join(dict.fromkeys(names))
+    return hint if len(hint) <= TOOL_HINT else hint[: TOOL_HINT - 3] + "..."
+
+
 # Set once, by the guard in gate_excerpt, so its WARN fires on the first failure
 # rather than on every transition after it.
 _PREDICATE_WARNED = False
@@ -626,7 +770,11 @@ def status_mark(rec):
 
 def open_questions(records, dead=frozenset()):
     """(id of the oldest unanswered AskUserQuestion, every AskUserQuestion id this
-    turn in the order asked, every one of them still unanswered).
+    turn in the order asked, every one of them still unanswered, the oldest's
+    question_hint or None, the NAMES of every other tool call still unanswered).
+
+    The last two are what an ASK or ATTN line may say about the wait; see
+    question_hint and tool_hint for what each is allowed to carry.
 
     The OLDEST, not the newest: parallel calls are shown one at a time in the
     order they were made, so the oldest open call is the dialog on screen, and
@@ -655,6 +803,8 @@ def open_questions(records, dead=frozenset()):
     asked = []
     answered = set()
     pending = set()  # every tool call this turn still without a result
+    called = {}  # id -> tool name, in call order, this turn
+    hints = {}  # AskUserQuestion id -> its question_hint
     last_was_call = False
     for rec in records:
         if rec.get("isSidechain"):
@@ -671,7 +821,7 @@ def open_questions(records, dead=frozenset()):
             ]
             if not results:
                 if content and not rec.get("isMeta") and (not pending or not last_was_call):
-                    asked, answered, pending = [], set(), set()
+                    asked, answered, pending, called = [], set(), set(), {}
                 continue
             for b in results:
                 answered.add(b.get("tool_use_id"))
@@ -684,11 +834,20 @@ def open_questions(records, dead=frozenset()):
                     continue
                 if b.get("id") and b.get("id") not in answered:
                     pending.add(b["id"])
+                    called[b["id"]] = b.get("name")
                 if b.get("name") == "AskUserQuestion" and b.get("id"):
                     asked.append(b["id"])
+                    if b["id"] not in hints:
+                        hints[b["id"]] = question_hint(b.get("input"))
     still = tuple(q for q in asked if q not in answered)
-    return (still[0] if still else None), tuple(asked), still
+    tools = tuple(
+        n for i, n in called.items() if i in pending and n != "AskUserQuestion"
+    )
+    oldest = still[0] if still else None
+    return oldest, tuple(asked), still, hints.get(oldest), tools
 
+
+NO_EVIDENCE = (None, (), (), None, ())
 
 # transcript path -> ((size, mtime_ns, dead ids), open_questions result). One
 # entry per worker ever read, so it stays as small as the run.
@@ -696,7 +855,7 @@ _OPEN_CACHE = {}
 
 
 def open_question(source, dead=frozenset()):
-    """open_questions() for a worker's transcript, or (None, (), ()) for no
+    """open_questions() for a worker's transcript, or NO_EVIDENCE for no
     evidence. `dead` is passed straight through.
 
     Read on every poll while a worker is in `ask`, and once when it is first
@@ -713,7 +872,7 @@ def open_question(source, dead=frozenset()):
     try:
         path = transcript_path(*source) if source else None
         if not path:
-            return None, (), ()
+            return NO_EVIDENCE
         st = os.stat(path)
         key = (st.st_size, st.st_mtime_ns, frozenset(dead))
         hit = _OPEN_CACHE.get(path)
@@ -724,11 +883,12 @@ def open_question(source, dead=frozenset()):
         _OPEN_CACHE[path] = (key, found)
         return found
     except Exception:
-        return None, (), ()
+        return NO_EVIDENCE
 
 
 def snapshot(names, paths):
-    """(name -> state, torn names, next poll's memo, unknown-value notes, sources, marks).
+    """(name -> state, torn names, next poll's memo, unknown-value notes, sources,
+    marks, name -> raw waitingFor of every blocked worker).
 
     `paths` maps a registry file to the wanted name last read out of it. It is
     what makes a torn read attributable at all: the file is named for the pid,
@@ -750,6 +910,11 @@ def snapshot(names, paths):
     them here: the read happens in main(), once, on the transition, because doing
     it in this loop would open a transcript for every idle worker on every poll.
 
+    `kinds` carries the raw `waitingFor` of every blocked worker, known or not,
+    because two ATTN routes differ in what may be said about them: a permission
+    prompt sits on a tool call the transcript can name, a session-limit dialog
+    sits on nothing, and naming the last tool called would mislead.
+
     `marks` carries each live worker's `statusUpdatedAt` (see status_mark), beside
     the state for the same reason `notes` is: the state is what compares between
     polls, and folding a timestamp into it would make every poll a change. A torn
@@ -761,6 +926,7 @@ def snapshot(names, paths):
     fresh = {}
     notes = {}
     sources = {}
+    kinds = {}
     for config_dir, d in registry_dirs():
         for path in glob.glob(os.path.join(d, "*.json")):
             rec, was_torn = read_record(path)
@@ -788,6 +954,7 @@ def snapshot(names, paths):
             status = rec.get("status")
             if status == "waiting":
                 waiting_for = rec.get("waitingFor") or ""
+                kinds[name] = waiting_for
                 state = WAITING_STATES.get(waiting_for)
                 if state is None:
                     # The same collapse as the `status` tail below, for the same
@@ -816,7 +983,7 @@ def snapshot(names, paths):
                 # otherwise become a state of its own, so the -> idle transition
                 # out of it would not be recognised and the DONE would be lost.
                 out[name] = "busy"
-    return out, torn, fresh, notes, sources, marks
+    return out, torn, fresh, notes, sources, marks, kinds
 
 
 def new_wait(waits, name, state, mark, qid, asked):
@@ -886,6 +1053,117 @@ def covered(waits, name, state, mark, qid):
     waits[name] = {"mark": mark, "qid": qid if qid is not None else prev, "absorb": absorb}
 
 
+def same_question(waits, name, qid, asked):
+    """Is a worker re-entering `ask` after a non-blocked poll still on the
+    question the last ASK covered?
+
+    The registry can leave `waiting` for a poll while the dialog stays on screen
+    — a status write between the question and its render, or a flicker — and the
+    state machine would print a fresh ASK for it every time it came back. That is
+    exactly the noise that teaches a supervisor to dismiss an ASK, which is how
+    the question this reminder machinery exists for was missed. So: the same open
+    call is the same question, and so is the one call new_wait would absorb as a
+    late copy of a bare ASK. Only POSITIVE evidence suppresses: an unknown id
+    reports, as it did before this existed.
+    """
+    w = waits.get(name)
+    if qid is None or not w:
+        return False
+    if qid == w["qid"]:
+        return True
+    if w["absorb"]:
+        prev = w["qid"]
+        k = asked.index(prev) + 1 if prev in asked else 0
+        if k < len(asked) and asked[k] == qid:
+            w["qid"], w["absorb"] = qid, False
+            return True
+    return False
+
+
+def age_text(seconds):
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def wait_age(mark):
+    """How long ago the registry says this wait began, from its statusUpdatedAt
+    (epoch ms; seconds accepted), or 0 when that cannot be trusted.
+
+    Read once, when the wait is first reported, and from then on the age runs on
+    the monotonic clock — so a wall-clock jump mid-wait shifts nothing, and only
+    the starting offset is exposed to it. A mark in the future or more than a week
+    old is a skewed clock or a foreign unit, not a fact, and counts as 0: an age
+    that is too young costs nothing, an absurd one costs the line its credibility.
+    """
+    if mark is None:
+        return 0.0
+    started = mark / 1000.0 if mark > 1e11 else float(mark)
+    age = time.time() - started
+    return age if 0 <= age <= 7 * 86400 else 0.0
+
+
+def parse_args(argv):
+    """(ledger, poll, remind, remind_max), or exit with USAGE.
+
+    The two positionals keep their old meaning and position, so every armed
+    Monitor command stays valid. Flags may sit anywhere after the script name.
+    """
+    pos, opts = [], {"--remind": REMIND, "--remind-max": REMIND_MAX}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--"):
+            key, eq, val = a.partition("=")
+            if key not in opts:
+                sys.exit(USAGE)
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    sys.exit(USAGE)
+                val = argv[i]
+            try:
+                opts[key] = float(val)
+            except ValueError:
+                sys.exit(USAGE)
+        else:
+            pos.append(a)
+        i += 1
+    if not 1 <= len(pos) <= 2:
+        sys.exit(USAGE)
+    # Parsed here, not at import: as a module-level `float(sys.argv[2])` this
+    # ran sixty lines before the check above could reject it, so the usage
+    # message was unreachable and a bad interval was a ValueError traceback in
+    # the supervisor's notification stream instead. Non-positive is rejected for
+    # the same reason — it reaches time.sleep and dies there.
+    poll = 2.0
+    if len(pos) > 1:
+        try:
+            poll = float(pos[1])
+        except ValueError:
+            sys.exit(USAGE)
+        if not 0 < poll < 86400:  # excludes nan and inf, which sleep rejects
+            sys.exit(USAGE)
+    remind, remind_max = opts["--remind"], opts["--remind-max"]
+    # 0 is the one way to turn reminders off, and it has to be said explicitly.
+    if not 0 <= remind < 86400 or not 0 < remind_max < 7 * 86400:
+        sys.exit(USAGE)
+    return pos[0], poll, remind, max(remind, remind_max)
+
+
+def emit(line, suffix):
+    """Print a line and its worker-derived suffix — or, if the suffix cannot be
+    printed, the line alone. The same net GATE has: a hint may add to a line,
+    never cost one."""
+    try:
+        print(line + suffix, flush=True)
+    except Exception:
+        print(line, flush=True)
+
+
 def main():
     # Monitor closes the pipe when it stops reading, and CPython turns that into
     # a BrokenPipeError plus an "Exception ignored in: <stdout>" dump at
@@ -908,25 +1186,15 @@ def main():
     except (AttributeError, OSError):
         pass  # a stdout that is not a reconfigurable text stream
 
-    if len(sys.argv) < 2:
-        sys.exit(USAGE)
-    ledger = sys.argv[1]
-
-    # Parsed here, not at import: as a module-level `float(sys.argv[2])` this
-    # ran sixty lines before the check above could reject it, so the usage
-    # message was unreachable and a bad interval was a ValueError traceback in
-    # the supervisor's notification stream instead. Non-positive is rejected for
-    # the same reason — it reaches time.sleep and dies there.
-    poll = 2.0
-    if len(sys.argv) > 2:
-        try:
-            poll = float(sys.argv[2])
-        except ValueError:
-            sys.exit(USAGE)
-        if not 0 < poll < 86400:  # excludes nan and inf, which sleep rejects
-            sys.exit(USAGE)
+    ledger, poll, remind, remind_max = parse_args(sys.argv[1:])
 
     seen = {}
+    # name -> the reminder clock of the wait its last ASK/ATTN reported:
+    # {"state", "start", "next", "step"}, all monotonic. Kept through a `busy`
+    # poll — a flicker that returns to the same question must not restart it —
+    # and dropped on idle and GONE, the two states that end every wait. Kept even
+    # with --remind 0, because same-question suppression reads its "state".
+    reminders = {}
     # name -> what the last ASK/ATTN for it covered: {"mark", "qid", "absorb"}.
     # Kept across non-blocked states on purpose — `qid` is compared against the
     # NEXT question to tell a stale transcript from a new call.
@@ -950,9 +1218,9 @@ def main():
     while True:
         names = wanted(ledger)
         if names:
-            now, torn, paths, notes, sources, marks = snapshot(names, paths)
+            now, torn, paths, notes, sources, marks, kinds = snapshot(names, paths)
         else:
-            now, torn, notes, sources, marks = {}, set(), {}, {}, {}
+            now, torn, notes, sources, marks, kinds = {}, set(), {}, {}, {}, {}
 
         if now or torn:
             deaf_since = None
@@ -982,30 +1250,61 @@ def main():
                 # into idle; open_questions drops it from then on.
                 dead = dead_asks.setdefault(name, set())
                 dead.update(open_question(sources.get(name), dead)[2])
-            qid, asked = None, ()
+            if state == "idle":
+                reminders.pop(name, None)  # idle ends every wait
+            qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
-                qid, asked, _ = open_question(sources.get(name), dead_asks.get(name, ()))
+                qid, asked, _, hint, _ = open_question(
+                    sources.get(name), dead_asks.get(name, ())
+                )
+            elif state == "attn" and kinds.get(name) == "permission prompt":
+                tools = open_question(sources.get(name), dead_asks.get(name, ()))[4]
+            # What the line may say about the wait, beyond its name. ASK: the
+            # question. ATTN: an unrecognised `waitingFor` is reported as itself
+            # — the state was collapsed to keep DONE working, so this line is the
+            # only place a new registry value can surface — and otherwise, on a
+            # permission prompt only, the NAMES of the tools still pending.
+            if state == "ask":
+                suffix = f' -- "{hint}"' if hint else ""
+            elif state == "attn" and name in notes:
+                suffix = f" -- unrecognised waitingFor {notes[name]!r}"
+            elif state == "attn":
+                th = tool_hint(tools)
+                suffix = f" -- {th}" if th else ""
+            else:
+                suffix = ""
+            tick = time.monotonic()
             if was == state:
                 blocked = state in ("ask", "attn")
-                if not blocked or not new_wait(waits, name, state, mark, qid, asked):
+                if not blocked:
+                    continue
+                if not new_wait(waits, name, state, mark, qid, asked):
+                    r = reminders.get(name)
+                    if remind and r and tick >= r["next"]:
+                        tag = "ASK " if state == "ask" else "ATTN"
+                        age = age_text(tick - r["start"])
+                        emit(f"STILL {tag} {name} {age}", suffix)
+                        r["step"] = min(r["step"] * 2, remind_max)
+                        r["next"] = tick + r["step"]
                     continue
                 was = None  # a new wait: report it exactly like a first sighting
+            elif (
+                state == "ask"
+                and was == "busy"
+                and reminders.get(name, {}).get("state") == "ask"
+                and same_question(waits, name, qid, asked)
+            ):
+                # The registry flickered out of `waiting` and back while the
+                # same dialog stayed open. Not a new question: no ASK, and the
+                # reminder clock runs on from where it was.
+                seen[name] = state
+                continue
             # A worker already blocked when first seen still needs a human, so
             # report it. A worker merely busy or idle at that point does not.
             if state == "ask":
-                print(f"ASK  {name}", flush=True)
+                emit(f"ASK  {name}", suffix)
             elif state == "attn":
-                # An unrecognised `waitingFor` is reported as itself here and
-                # nowhere else. The state was collapsed to keep DONE working, so
-                # this line is the only place a new registry value can surface —
-                # without it the string that fell through arrives invisibly and
-                # the next reader has no evidence it ever existed.
-                extra = (
-                    f" -- unrecognised waitingFor {notes[name]!r}"
-                    if name in notes
-                    else ""
-                )
-                print(f"ATTN {name}{extra}", flush=True)
+                emit(f"ATTN {name}", suffix)
             elif state == "idle" and was == "busy":
                 # One transition, two renderings. The registry says only that a
                 # turn ended; the transcript says whether the worker ended it by
@@ -1043,6 +1342,12 @@ def main():
                 # Every path that reaches here in a blocked state has just
                 # printed its ASK or ATTN, so this is what that line covered.
                 covered(waits, name, state, mark, qid)
+                reminders[name] = {
+                    "state": state,
+                    "start": tick - wait_age(mark),
+                    "next": tick + remind,
+                    "step": remind,
+                }
             seen[name] = state
 
         for name in [n for n in seen if n not in now]:
@@ -1083,6 +1388,7 @@ def main():
             print(f"GONE {name}", flush=True)
             del seen[name]
             waits.pop(name, None)
+            reminders.pop(name, None)
             del misses[name]
 
         time.sleep(poll)
