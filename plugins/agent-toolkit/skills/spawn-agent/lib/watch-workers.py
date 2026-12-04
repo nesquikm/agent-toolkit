@@ -617,7 +617,7 @@ SECRETS = [
 _KEY = (
     r"(?:pass(?:word|wd|phrase)?|secret|token|api(?:[_-]|\s+)?key|"
     r"access(?:[_-]|\s+)?key|private(?:[_-]|\s+)?key|auth(?:orization)?|cookie|"
-    r"session[_-]?id|credentials?)"
+    r"session(?:[_-]|\s+)?id|credentials?)"
 )
 _KEY_ANY = re.compile(r"(?i)" + _KEY)
 _SEP = "_ \t\"'-"
@@ -643,6 +643,8 @@ def _label_keys(label):
         if starts and ends:
             found.append(k.group(0))
     return found
+
+
 _WEAK = re.compile(r"(?i)token|auth|session")
 SECRET_KV = re.compile(
     r"(?i)(?<![A-Za-z0-9])"

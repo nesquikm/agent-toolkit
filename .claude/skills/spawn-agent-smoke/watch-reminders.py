@@ -450,6 +450,7 @@ h8 = [
     ("dbPassword: hunter2xyz?", "hunter2", None),
     ("PGPASSWORD=hunter2xyz psql?", "hunter2", None),
     ("export MYSECRET=hunter2xyz?", "hunter2", None),
+    ("Session ID: abc123def456?", "abc123", None),
     ("Should I bypass: yes or no?", None, "bypass: yes or no?"),
     ("Is the compass: north?", None, "compass: north?"),
     ("Pick the session: old or new?", None, "session: old or new?"),
