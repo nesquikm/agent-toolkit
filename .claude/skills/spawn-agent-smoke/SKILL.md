@@ -2439,7 +2439,7 @@ a live worker cannot be talked into fire as well.
 **11a to 11c run before teardown and use their own worker.** Before, because every line
 they produce comes from the run's watcher and teardown stops it. Their own worker,
 because 11c deliberately kills one, and killing the worker checks 7–10 rest on would
-destroy their evidence. **11d to 11g need none of it** — all four are synthetic harnesses
+destroy their evidence. **11d to 11h need none of it** — all five are synthetic harnesses
 against `watch-workers.py`, hermetic through a fake `HOME`, and may be run at any point,
 including after teardown.
 
@@ -2482,7 +2482,11 @@ Wait for the registry as usual, then give it something that must ask:
  "message": "Run this exact shell command and reply with its first line: ls /usr/share/dict\n\nSend the reply to uds:/tmp/cc-socks/<your own pid>.sock — that is the session that sent you this message, and the same address is on this message as its `from`."}
 ```
 
-PASS on **`ATTN <NAME2>`** from the run's watcher. Measured 2026-08-12 on herdr: 7.07 s
+PASS on **`ATTN <NAME2>`** from the run's watcher, normally ending
+**`-- pending Bash`** — the tool's name read from the transcript, and nothing of its
+command: a line here that contains `ls` or `/usr/share/dict` is a FAIL, because the
+watcher has started printing arguments. A bare `ATTN <NAME2>` passes too (the call can
+reach the transcript a poll after the registry's `waiting`). Measured 2026-08-12 on herdr: 7.07 s
 from sending the task to the registry recording the block, and 3.9 s in an earlier
 probe.
 
@@ -2613,9 +2617,12 @@ Let that turn finish, then ask for the other kind of block:
  "message": "Call the AskUserQuestion tool exactly once, asking whether to proceed with option A or option B. Do no other work and read nothing; just ask, and wait for the answer."}
 ```
 
-PASS on **`ASK  <NAME2>`** — not `ATTN`. Note the **two** spaces: the watcher pads `ASK`
-to align with `ATTN`/`DONE`/`GONE` (`print(f"ASK  {name}")`), and this check invites
-matching the literal string. Then the same registry pair, and this time `waitingFor`
+PASS on **`ASK  <NAME2> -- "<its question>"`** — not `ATTN`. Note the **two** spaces: the
+watcher pads `ASK` to align with `ATTN`/`DONE`/`GONE`, and this check invites matching the
+literal string. The quoted question is the live half of 11h's hint cases; a bare
+`ASK  <NAME2>` passes only if a `STILL ASK` carrying the question follows. If you leave
+the question open past 120 s, that `STILL ASK  <NAME2> 2m -- "…"` line is the live proof
+of the reminder — worth recording, not required. Then the same registry pair, and this time `waitingFor`
 **must** contain `input` — measured on both hosts 2026-08-12 as literally `input needed`.
 
 Those two lines are the whole content of this check: one `waiting` status routed to two
@@ -3115,7 +3122,10 @@ python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch
 ```
 
 PASS on **exit 0** and sixteen `PASS` lines ending in `FAILURES: 0`. Each case prints its own
-expected and actual lines when it fails, so a FAIL names itself.
+expected and actual lines when it fails, so a FAIL names itself. Since v0.12.4 the
+expected `ASK` lines carry the question hint where the transcript already holds the
+call, so every case also asserts that the hint names the **right** question — the one
+the line is about, not the previous or the next.
 
 What it guards is the defect found on 2026-11-30: a worker answering one
 `AskUserQuestion` and raising another while the watcher printed nothing, so the user
@@ -3172,6 +3182,62 @@ no result, and nothing followed it — but a pinned id is worse than no evidence
 9, 10, A, A2, B, F1 and F2, each printing one `ASK` or `ATTN` where two are owed. Against
 the second version of this fix it fails exactly A, A2, B and D, and against the third
 exactly F1 and F2. That contrast is the check.
+
+### 11h. A wait nobody answered is said again, and says what it is — *synthetic*
+
+The harness sits beside 11g's and is hermetic the same way:
+
+```bash
+W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-reminders.py" "$W"
+```
+
+PASS on **exit 0** and `FAILURES: 0`; it takes about seventy seconds, most of it the
+reminder cases waiting for their reminders. A failing case prints what it expected (as
+regular expressions) and what it got.
+
+What it guards is the incident of 2026-12-04: an orchestrator read a worker's screen a
+moment after its `ASK`, while the worker was still finishing the step before, called
+the line stale — and the watcher, having printed its one line, never spoke again, so
+the question sat until a human found it. Three groups:
+
+- **R, reminders.** A worker that stays blocked gets `STILL ASK` / `STILL ATTN` lines
+  with the wait's age — at `--remind`, then doubling to `--remind-max` (R1), never
+  silent however long the wait (R13), off with `--remind 0` (R2). The age is the
+  registry's `statusUpdatedAt`, so a re-armed watcher does not call a five-minute wait
+  new (R7), and a skewed or second-unit mark cannot make it absurd (R8). Idle, death and
+  a torn read end, end and hold the clock respectively (R9, R10, R11). **R3 is the
+  incident's own shape**: the registry flickering busy ↔ waiting four times while the
+  same `AskUserQuestion` stays open gives **one** `ASK`, and the reminder age keeps
+  climbing across the flickers — and so does the backoff (R3c); `--remind` above
+  `--remind-max` is a floor, not undercut (R3d). R4 and R5 are its limits: a different
+  open call after the flicker is a new `ASK`, and so is a return the transcript cannot
+  identify — suppression needs positive evidence. R5b–R5d came from review: a **bare**
+  `ASK` (the call not yet in the transcript) anchors nothing, so after a turn reset the
+  next question gets its own `ASK` (R5b — the first version of the fix swallowed it,
+  and under `--remind 0` lost it outright), while a late copy anchored on a known call
+  is still absorbed (R5c) and a call that is not that copy is not (R5d).
+- **H, hints.** The `ASK` quotes the open question (R6: on the reminder, when the call
+  reached the transcript late), names the first of several (H3), and survives a hostile
+  question — escape sequences, a newline, eight shapes of credential, 400 characters —
+  as one printable line of at most 120 characters with every secret `[redacted]` and
+  the honest parts (a path, a sha) intact (H4, H6). H7 is review's list of 2026-12-04:
+  `Authorization: Bearer <tok>`, env-style labels (`AWS_SECRET_ACCESS_KEY=`,
+  `DB_PASSWORD=`), base64 containing `/`, a token split by a zero-width character —
+  all four leaked from the first version — plus prose it over-redacted (`the token:
+  refresh or access?`), a double quote that could close the hint, and a value straddling
+  the 120-character cut. H8 is the final reviewer's: a quoted label (`{"password": "…"}`), a two-word one (`secret key:`, `API key:`) — both leaked — punctuation the value swallowed, and `bypass:` read as a password. A permission prompt's `ATTN` names
+  the pending tool and **no byte of its arguments** (H1); a session-limit dialog names
+  nothing (H2); garbage input costs only the hint (H5).
+- **C, CLI.** The old `<ledger> [poll]` form runs unchanged, the flags parse in either
+  spelling and in any position, and every bad value is a usage line with exit 1, never
+  a traceback in the notification stream.
+
+**Against v0.12.3's watcher it fails every case that expects a `STILL` line, a hint or a
+flag.** That watcher reads only the first two arguments and silently ignores the flags
+after them, so the runs go ahead and simply never remind; the import cases record one
+FAIL for the missing functions and carry on to the CLI cases. Against the first version
+of this fix (9e9bd27) it fails exactly R5b and H7a–c. That contrast is the check.
 
 ## 12. Teardown, and proof that nothing leaked
 
