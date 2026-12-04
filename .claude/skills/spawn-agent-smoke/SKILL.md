@@ -3226,7 +3226,7 @@ the question sat until a human found it. Three groups:
   `DB_PASSWORD=`), base64 containing `/`, a token split by a zero-width character —
   all four leaked from the first version — plus prose it over-redacted (`the token:
   refresh or access?`), a double quote that could close the hint, and a value straddling
-  the 120-character cut. A permission prompt's `ATTN` names
+  the 120-character cut. H8 is the final reviewer's: a quoted label (`{"password": "…"}`), a two-word one (`secret key:`, `API key:`) — both leaked — punctuation the value swallowed, and `bypass:` read as a password. A permission prompt's `ATTN` names
   the pending tool and **no byte of its arguments** (H1); a session-limit dialog names
   nothing (H2); garbage input costs only the hint (H5).
 - **C, CLI.** The old `<ledger> [poll]` form runs unchanged, the flags parse in either

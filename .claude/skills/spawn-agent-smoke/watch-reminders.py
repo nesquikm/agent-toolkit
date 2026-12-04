@@ -437,6 +437,25 @@ lost = [(t, ww.safe_hint(t, 1000)) for t, frag in kept if frag not in (ww.safe_h
 check("H7b prose and paths are not over-redacted", not lost, lost)
 inj = ww.safe_hint('Proceed?" ATTN other -- "pending Bash', 1000) or ""
 check("H7c a double quote cannot close the hint", '"' not in inj and inj != "", inj)
+# H8. The final review's shapes: quoted (JSON/YAML) labels, two-word labels,
+#     punctuation the value swallowed, and `pass` inside an ordinary word.
+h8 = [
+    ('Use {"password": "hunter2xyz"} for the DB?', "hunter2", None),
+    ("Set 'password': 'hunter2xyz'?", "hunter2", None),
+    ("Is the secret key: Zx9pQ2rT7v correct?", "Zx9pQ", None),
+    ("my API key: 9f8a7b6c5d4e1234, keep it?", "9f8a7b", None),
+    ("Deploy with GITHUB_TOKEN=abc?", "=abc", "GITHUB_TOKEN=[redacted]?"),
+    ("Should I bypass: yes or no?", None, "bypass: yes or no?"),
+    ("Is the compass: north?", None, "compass: north?"),
+    ("Pick the session: old or new?", None, "session: old or new?"),
+]
+bad = []
+for text, leak, keep in h8:
+    out = ww.safe_hint(text, 1000) or ""
+    if (leak and leak in out) or (keep and keep not in out) or not out:
+        bad.append((text, out))
+check("H8 quoted and two-word labels redact; punctuation and plain words survive", not bad, bad)
+
 straddle = "x" * 105 + " password=hunter2secretvalue"
 th = ww.safe_hint(straddle) or ""
 check("H7d redaction runs before the trim (a value cut by the trim still never leaks)",

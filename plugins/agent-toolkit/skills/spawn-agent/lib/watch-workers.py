@@ -30,8 +30,9 @@ blocked worker, one per new wait even when the state string has not changed:
   STILL ASK  <name> <age>   the same wait, still open — a reminder, never a new
   STILL ATTN <name> <age>   event. First after --remind seconds (default 120),
                 then at doubling intervals capped at --remind-max (default
-                600), for as long as the worker stays blocked; --remind 0
-                turns reminders off. It carries the same suffix as the line it
+                600, and never below --remind: a smaller cap is clamped up),
+                for as long as the worker stays blocked; --remind 0 turns
+                reminders off. It carries the same suffix as the line it
                 repeats, so a hint the transcript had not written yet when the
                 ASK went out arrives here. `^ASK` / `^ATTN` filters do not
                 match it, by design.
@@ -603,15 +604,23 @@ SECRETS = [
 #   `session` labels written as prose (`label: value`) keep a value that does
 #   not look generated; a strong label, an assignment (`=`), a quoted value or a
 #   scheme always redacts. Erring here leaks only a plain dictionary word.
+# - The label may be quoted or two words (the final review, same day): a JSON or
+#   YAML line — `{"password": "x"}` — and `secret key: x`, `API key: x` all
+#   passed verbatim. The label may now close a quote and carry ` key`.
+# - The keyword must stand at a token boundary (start, `_`, `-` or space before
+#   it), or `bypass:` and `compass:` read as passwords and lost the very word a
+#   supervisor would route on. `MYSECRET=` is the price: an identifier that glues
+#   the keyword to a prefix without a separator is not recognised as a label.
 _KEY = (
-    r"(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|"
-    r"private[_-]?key|auth(?:orization)?|cookie|session[_-]?id|credentials?)"
+    r"(?:pass(?:word|wd|phrase)?|secret|token|api(?:[_-]|\s+)?key|"
+    r"access(?:[_-]|\s+)?key|private(?:[_-]|\s+)?key|auth(?:orization)?|cookie|"
+    r"session[_-]?id|credentials?)"
 )
+_KEY_AT = re.compile(r"(?i)(?:^|[_\s\"'-])(" + _KEY + r")(?=$|[_\s\"':=-])")
 _WEAK = re.compile(r"(?i)token|auth|session")
-_STRONG = re.compile(r"(?i)pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|cookie|credential")
 SECRET_KV = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
-    r"([A-Za-z0-9_-]*?" + _KEY + r"[A-Za-z0-9_]*\s*([:=])\s*)"
+    r"([A-Za-z0-9_-]*?" + _KEY + r"(?:[A-Za-z0-9_]|\s+key\b)*[\"']?\s*([:=])\s*)"
     r"((?:(?:bearer|basic|token)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+))"
 )
 # A bare `Bearer <tok>` / `Basic <b64>` with no label in front. The value must
@@ -626,11 +635,20 @@ def _credential_like(v):
 
 def _kv(m):
     label, sep, value = m.group(1), m.group(2), m.group(3)
-    weak_only = _WEAK.search(label) and not _STRONG.search(label)
+    keys = [k.group(1) for k in _KEY_AT.finditer(label)]
+    if not keys:
+        return m.group(0)  # `bypass:` -- the keyword is inside another word
+    weak_only = all(_WEAK.match(k) for k in keys)
     if weak_only and sep == ":" and value[:1] not in "\"'":
         if not re.match(r"(?i)(?:bearer|basic|token)\s", value) and not _credential_like(value):
             return m.group(0)
-    return label + "[redacted]"
+    # Sentence punctuation the value swallowed goes back, so the hint still reads
+    # as the question it was. A quoted value keeps its own closing quote inside.
+    tail = ""
+    if value[:1] not in "\"'":
+        stripped = value.rstrip("?!.)")
+        tail = value[len(stripped):]
+    return label + "[redacted]" + tail
 
 
 def _scheme(m):
