@@ -388,22 +388,21 @@ if not all(hasattr(ww, f) for f in ("redact", "safe_hint", "tool_hint", "age_tex
     # A watcher from before this check (v0.12.3) has none of these: say so as a
     # failure and go on to the CLI cases, rather than dying on an AttributeError.
     check("H6 the hint functions exist", False, "redact/safe_hint/tool_hint/age_text missing")
-    ww = None
+
+    class _Dead:  # every later call answers "" and its check FAILs instead of raising
+        def __getattr__(self, _):
+            return lambda *a, **k: ""
+    ww = _Dead()
 cases = [
     ("uuid 11111111-2222-3333-4444-555555555555 kept", "11111111-2222-3333-4444-555555555555"),
     ("sha 0456a88aa0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5 kept", "0456a88aa0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5"),
     ("branch feature-make-the-watcher-remind-every-two-minutes kept", "remind-every-two-minutes"),
 ]
-ok = ww is not None and all(keep in ww.redact(text) for text, keep in cases)
+ok = all(keep in ww.redact(text) for text, keep in cases)
 gone = ["xoxb-1234567890-abcdefghij", "AIza" + "B" * 35, "a" * 64]
 ok = ok and all(g not in ww.redact("x " + g + " y") for g in gone)
 check("H6 redact keeps uuid/sha/kebab, drops slack/google/64-hex", ok,
       [ww.redact(t) for t, _ in cases] + [ww.redact(g) for g in gone])
-if ww is None:
-    class _Dead:
-        def __getattr__(self, _):
-            return lambda *a, **k: ""
-    ww = _Dead()
 whole = ww.safe_hint(nasty, 10_000)  # untrimmed: the secrets past the cut too
 check("H6a the whole hostile text, untrimmed, leaks nothing; keys keep their label",
       "password=[redacted]" in whole and "token: [redacted]" in whole and
@@ -447,7 +446,11 @@ check("H7d redaction runs before the trim (a value cut by the trim still never l
 
 
 def usage_rc(*args):
-    p = subprocess.run([sys.executable, W, *args], capture_output=True, text=True, timeout=10)
+    try:
+        p = subprocess.run([sys.executable, W, *args], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        # A watcher that accepted the arguments and started watching: not a usage error.
+        return "ran (no usage error)", ""
     return p.returncode, p.stderr
 
 
