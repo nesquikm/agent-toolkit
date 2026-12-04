@@ -64,6 +64,7 @@ import re
 import signal
 import string
 import sys
+import unicodedata
 
 # The profile list is `peer.py`'s, not a second copy of it — see `registry_dirs`.
 # Imported by path because this file is run as a script from anywhere, and
@@ -586,48 +587,111 @@ SECRETS = [
     # Credentials in a URL.
     re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
 ]
-# `password=hunter2`, `token: abc`, `Authorization: Bearer abc` — keep the key,
-# drop the value, so the hint still says what kind of thing was asked about.
-SECRET_KV = re.compile(
-    r"(?i)\b((?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|"
-    r"private[_-]?key|auth(?:orization)?|bearer|cookie|session[_-]?id|credentials?)"
-    r"\s*[:=]\s*|bearer\s+)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+# `password=hunter2`, `DB_PASSWORD=x`, `Authorization: Bearer abc` — keep the
+# label, drop the value, so the hint still says what kind of thing was asked
+# about. Three measured leaks shaped this (review of 2026-12-04):
+#
+# - The label may be an identifier, not a word: `AWS_SECRET_ACCESS_KEY=`,
+#   `client_secret=`. `\b` never fires inside one (`_` is a word character), so
+#   the anchor is "no letter or digit before" and the label may carry any
+#   identifier prefix and suffix around its keyword.
+# - The value may carry a scheme: `Authorization: Bearer <tok>` once matched the
+#   word `Bearer` as the value and printed the token after it. The scheme is now
+#   part of the value.
+# - A weak label in prose is not a credential: `the token: refresh or access?`
+#   lost the very word that said what was asked. So `token`, `auth` and
+#   `session` labels written as prose (`label: value`) keep a value that does
+#   not look generated; a strong label, an assignment (`=`), a quoted value or a
+#   scheme always redacts. Erring here leaks only a plain dictionary word.
+_KEY = (
+    r"(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key|auth(?:orization)?|cookie|session[_-]?id|credentials?)"
 )
+_WEAK = re.compile(r"(?i)token|auth|session")
+_STRONG = re.compile(r"(?i)pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|cookie|credential")
+SECRET_KV = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"([A-Za-z0-9_-]*?" + _KEY + r"[A-Za-z0-9_]*\s*([:=])\s*)"
+    r"((?:(?:bearer|basic|token)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+))"
+)
+# A bare `Bearer <tok>` / `Basic <b64>` with no label in front. The value must
+# look generated, or "who is the bearer of this cert?" loses its noun.
+SCHEME = re.compile(r"(?i)(?<![A-Za-z0-9])((?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]+)")
+
+
+def _credential_like(v):
+    v = v.rstrip(".?!)]'\"")
+    return len(v) >= 8 and bool(re.search(r"[0-9]|[^A-Za-z]", v))
+
+
+def _kv(m):
+    label, sep, value = m.group(1), m.group(2), m.group(3)
+    weak_only = _WEAK.search(label) and not _STRONG.search(label)
+    if weak_only and sep == ":" and value[:1] not in "\"'":
+        if not re.match(r"(?i)(?:bearer|basic|token)\s", value) and not _credential_like(value):
+            return m.group(0)
+    return label + "[redacted]"
+
+
+def _scheme(m):
+    return m.group(1) + "[redacted]" if _credential_like(m.group(2)) else m.group(0)
+
+
 # Any long unbroken run of token characters that looks generated: upper case,
 # lower case AND digits together (base64, most vendor keys), or more hex than a
-# git sha holds. `/` is not a token character here, so a path is judged segment
-# by segment and a long branch or file name in plain kebab case survives — the
-# things a question honestly quotes. A uuid survives too. What this misses — an
-# all-lowercase key with no label in front of it — is the deny-list's known gap.
-LONG_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
+# git sha holds. `/` IS a token character, because standard base64 — an AWS
+# secret key, for one — contains it, and splitting on it left every piece under
+# the length floor. A run that starts with `/` is a path, though, and is judged
+# segment by segment, so a long file or branch name survives unless it is itself
+# generated. A uuid survives too. What this misses — an all-lowercase key with no
+# label in front of it — is the deny-list's known gap.
+LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+SEGMENT_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
 UUID_RUN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _generated(s):
+    if UUID_RUN.fullmatch(s):
+        return False
+    return bool(
+        (re.search(r"[A-Z]", s) and re.search(r"[a-z]", s) and re.search(r"[0-9]", s))
+        or re.fullmatch(r"[0-9a-fA-F]{41,}", s)
+    )
 
 
 def _long_run(m):
     s = m.group(0)
-    if UUID_RUN.fullmatch(s):
-        return s
-    generated = (
-        re.search(r"[A-Z]", s) and re.search(r"[a-z]", s) and re.search(r"[0-9]", s)
-    ) or re.fullmatch(r"[0-9a-fA-F]{41,}", s)
-    return "[redacted]" if generated else s
+    if s.startswith("/"):
+        return SEGMENT_RUN.sub(lambda n: "[redacted]" if _generated(n.group(0)) else n.group(0), s)
+    return "[redacted]" if _generated(s) else s
 
 
 def redact(text):
     for pat in SECRETS:
         text = pat.sub("[redacted]", text)
-    text = SECRET_KV.sub(lambda m: m.group(1) + "[redacted]", text)
+    text = SECRET_KV.sub(_kv, text)
+    text = SCHEME.sub(_scheme, text)
     return LONG_RUN.sub(_long_run, text)
 
 
 def safe_hint(text, limit=HINT):
-    """Worker-written text, made fit to ride in a notification line. Or None."""
+    """Worker-written text, made fit to ride in a notification line. Or None.
+
+    Format characters (zero-width spaces and joiners, bidi marks, a soft hyphen)
+    are DELETED, not spaced: pasted into the middle of a token they would split it
+    into halves no pattern recognises. Everything else unprintable becomes a
+    space. A double quote becomes a single one, because the hint rides inside
+    `-- "..."` and an unescaped quote would let a question close it and append
+    text that reads as more of the line.
+    """
     if not isinstance(text, str):
         return None
     text = ANSI.sub(" ", text)
-    text = "".join(c if c.isprintable() else " " for c in text)
-    text = " ".join(redact(text).split())
+    text = "".join(
+        "" if unicodedata.category(c) == "Cf" else (c if c.isprintable() else " ")
+        for c in text
+    )
+    text = " ".join(redact(text).split()).replace('"', "'")
     if not text:
         return None
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
@@ -1071,9 +1135,16 @@ def same_question(waits, name, qid, asked):
         return False
     if qid == w["qid"]:
         return True
-    if w["absorb"]:
-        prev = w["qid"]
-        k = asked.index(prev) + 1 if prev in asked else 0
+    # A late copy of the last ASK's question is the one call asked right after
+    # the call that ASK covered — and only when that call is KNOWN and still in
+    # this turn's list. A bare ASK (no id at all) anchors nothing: after a turn
+    # reset the first call of the new turn is a new question, and absorbing it
+    # here lost its ASK outright under --remind 0 (review of 2026-12-04). So a
+    # bare ASK followed by a flicker reports again, with its hint: one extra line
+    # is the price of never vouching for a dialog nobody saw.
+    prev = w["qid"]
+    if w["absorb"] and prev is not None and prev in asked:
+        k = asked.index(prev) + 1
         if k < len(asked) and asked[k] == qid:
             w["qid"], w["absorb"] = qid, False
             return True

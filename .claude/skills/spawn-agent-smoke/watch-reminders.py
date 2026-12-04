@@ -172,6 +172,29 @@ ages = [int(re.search(r" (\d+)s", g).group(1)) for g in got if g.startswith("STI
 check("R3b the clock did not restart on a flicker (last age >= 4 s)",
       bool(ages) and ages[-1] >= 4, ages)
 
+# R3c. Flickers must not reset the backoff either: with --remind 1 --remind-max
+#      4 the reminders land at ~1, ~3, ~7 s however often the registry flickers.
+r = Rig(args=("--remind", "1", "--remind-max", "4"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("f1", "Flicker?"))
+t0 = time.time()
+while time.time() - t0 < 7.6:
+    r.reg("waiting", "input needed", ms_now()); hold(0.9)
+    r.reg("busy", mark=ms_now()); hold(0.25)
+r.reg("waiting", "input needed", ms_now()); hold(0.8)
+got = r.finish()
+ages = [int(re.search(r" (\d+)s", g).group(1)) for g in got if g.startswith("STILL")]
+check("R3c backoff survives flickers: ages ~1, 3, 7 (+-1)", got[:1] == ["ASK  " + NAME + ' -- "Flicker?"']
+      and len(ages) == 3 and all(abs(a - w) <= 1 for a, w in zip(ages, (1, 3, 7))), got)
+
+# R3d. --remind above --remind-max: the floor is --remind, never below it.
+r = Rig(args=("--remind", "2", "--remind-max", "1"))
+r.reg("waiting", "input needed", ms_now()); hold(4.7)
+got = r.finish()
+ages = [int(re.search(r" (\d+)s", g).group(1)) for g in got if g.startswith("STILL")]
+check("R3d remind 2 > max 1 -> ages 2, 4 (+-1), not every second", len(ages) == 2
+      and all(abs(a - w) <= 1 for a, w in zip(ages, (2, 4))), got)
+
 # R4. A flicker that comes back on a DIFFERENT open call is a new question.
 r = Rig(args=("--remind", "30"))
 r.reg("busy", mark=ms_now()); hold(0.6)
@@ -184,12 +207,50 @@ match("R4 busy, then a new call -> a second ASK", r.finish(),
 
 # R5. A flicker whose open id is unknown still reports, as before this existed:
 #     suppression needs POSITIVE evidence that it is the same question.
+#     The mark does not move on the return, so new_wait cannot rescue a wrongly
+#     suppressed ASK a poll later: same_question alone decides.
 r = Rig(args=("--remind", "30"))
 r.reg("busy", mark=ms_now()); hold(0.6)
-r.reg("waiting", "input needed", ms_now()); hold(0.6)
+m = ms_now(); r.reg("waiting", "input needed", m); hold(0.6)
 r.reg("busy", mark=ms_now()); hold(0.6)
-r.reg("waiting", "input needed", ms_now()); hold(0.6)
-match("R5 no transcript, ask/busy/ask -> two ASK", r.finish(), [ASK, ASK])
+r.reg("waiting", "input needed", m); hold(0.6)
+match("R5 no transcript, ask/busy/ask, same mark -> two ASK", r.finish(), [ASK, ASK])
+
+# R5b. The review's t3: a BARE ask (call not yet in the transcript), answered
+#      before any poll saw it open, then a new turn and a new question with no
+#      idle observed between. The new question must get its own ASK -- a bare
+#      ASK anchors nothing, so it cannot vouch for the next turn's first call.
+r = Rig(args=("--remind", "0"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); m = ms_now(); r.reg("waiting", "input needed", m); hold(0.6)
+r.tx_line(ask_use("q1", "First?")); r.tx_line(result("q1")); r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("next turn")); r.tx_line(ask_use("q2", "Second question?"))
+r.reg("waiting", "input needed", m); hold(0.6)
+match("R5b bare ASK, turn reset, new call -> its own ASK", r.finish(),
+      [ASK, ASK + SQ("Second question?")])
+
+# R5c. An ANCHORED late copy is absorbed: ASK q1 (seen), q1 answered and the
+#      registry waits again before q2 reaches the transcript (a bare ASK about
+#      q2), a flicker, then q2 lands. q2 is the question that bare ASK was
+#      about -- no third line.
+r = Rig(args=("--remind", "0"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("q1", "One?")); r.reg("waiting", "input needed", ms_now()); hold(0.6)
+r.tx_line(result("q1")); m = ms_now(); r.reg("waiting", "input needed", m); hold(0.6)
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(ask_use("q2", "Two?")); r.reg("waiting", "input needed", m); hold(0.6)
+match("R5c anchored late copy after a flicker -> absorbed", r.finish(), [ASK + SQ("One?"), ASK])
+
+# R5d. The same, but the call after q1 was answered unseen and a THIRD call is
+#      the one open: that is not the late copy, it is a new question.
+r = Rig(args=("--remind", "0"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("q1", "One?")); r.reg("waiting", "input needed", ms_now()); hold(0.6)
+r.tx_line(result("q1")); m = ms_now(); r.reg("waiting", "input needed", m); hold(0.6)
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(ask_use("q2", "Two?")); r.tx_line(result("q2")); r.tx_line(ask_use("q3", "Three?"))
+r.reg("waiting", "input needed", m); hold(0.6)
+match("R5d not the next call -> a new ASK", r.finish(), [ASK + SQ("One?"), ASK, ASK + SQ("Three?")])
 
 # R6. The hint the transcript had not written when the ASK went out arrives on
 #     the reminder: registry first, tool_use a second later.
@@ -323,16 +384,26 @@ match("H5 garbage input -> bare ASK, watcher alive", r.finish(), [ASK, CLEAR])
 spec = importlib.util.spec_from_file_location("ww", W)
 ww = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ww)
+if not all(hasattr(ww, f) for f in ("redact", "safe_hint", "tool_hint", "age_text")):
+    # A watcher from before this check (v0.12.3) has none of these: say so as a
+    # failure and go on to the CLI cases, rather than dying on an AttributeError.
+    check("H6 the hint functions exist", False, "redact/safe_hint/tool_hint/age_text missing")
+    ww = None
 cases = [
     ("uuid 11111111-2222-3333-4444-555555555555 kept", "11111111-2222-3333-4444-555555555555"),
     ("sha 0456a88aa0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5 kept", "0456a88aa0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5"),
     ("branch feature-make-the-watcher-remind-every-two-minutes kept", "remind-every-two-minutes"),
 ]
-ok = all(keep in ww.redact(text) for text, keep in cases)
+ok = ww is not None and all(keep in ww.redact(text) for text, keep in cases)
 gone = ["xoxb-1234567890-abcdefghij", "AIza" + "B" * 35, "a" * 64]
 ok = ok and all(g not in ww.redact("x " + g + " y") for g in gone)
 check("H6 redact keeps uuid/sha/kebab, drops slack/google/64-hex", ok,
       [ww.redact(t) for t, _ in cases] + [ww.redact(g) for g in gone])
+if ww is None:
+    class _Dead:
+        def __getattr__(self, _):
+            return lambda *a, **k: ""
+    ww = _Dead()
 whole = ww.safe_hint(nasty, 10_000)  # untrimmed: the secrets past the cut too
 check("H6a the whole hostile text, untrimmed, leaks nothing; keys keep their label",
       "password=[redacted]" in whole and "token: [redacted]" in whole and
@@ -344,6 +415,33 @@ check("H6b tool_hint refuses a name that is not a name",
       and ww.tool_hint([]) is None, [ww.tool_hint(["Bash", "rm -rf /"])])
 check("H6c age_text", [ww.age_text(s) for s in (0, 59, 60, 3599, 3600, 3725)] ==
       ["0s", "59s", "1m", "59m", "1h00m", "1h02m"], [ww.age_text(s) for s in (0, 59, 60, 3725)])
+
+# H7. The leaks review found on 2026-12-04, and the prose it over-redacted.
+leak_cases = [
+    ("Use header Authorization: Bearer abcdef.ghijk-lmnop ok?", "abcdef"),
+    ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpw"),
+    ("Use AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ok?", "wJalr"),
+    ("Set DB_PASSWORD=hunter2correct?", "hunter2"),
+    ("client_secret=s3cr3tvalue123 ok?", "s3cr3t"),
+    ("MY_TOKEN=abcdefgh ok", "abcdefgh"),
+    ("Key is abcDEF123+/xyzABC987+/qrsTUV456+/lmnOPQ012== fine?", "xyzABC987"),
+    ("ghp_\u200bABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ok?", "ABCDEFGHIJ"),
+    ("Bearer abc123defg please", "abc123defg"),
+]
+leaked = [(t, ww.safe_hint(t, 1000)) for t, frag in leak_cases if frag in (ww.safe_hint(t, 1000) or frag)]
+check("H7a every review-found shape is redacted", not leaked, leaked)
+kept = [("Should I use the token: refresh or access?", "token: refresh or access"),
+        ("Who is the bearer of this cert?", "bearer of this cert"),
+        ("Edit /Users/ns/workspace/agent-toolkit/plugins/agent-toolkit/skills/spawn-agent/lib/watch-workers.py?",
+         "spawn-agent/lib/watch-workers.py")]
+lost = [(t, ww.safe_hint(t, 1000)) for t, frag in kept if frag not in (ww.safe_hint(t, 1000) or "")]
+check("H7b prose and paths are not over-redacted", not lost, lost)
+inj = ww.safe_hint('Proceed?" ATTN other -- "pending Bash', 1000) or ""
+check("H7c a double quote cannot close the hint", '"' not in inj and inj != "", inj)
+straddle = "x" * 105 + " password=hunter2secretvalue"
+th = ww.safe_hint(straddle) or ""
+check("H7d redaction runs before the trim (a value cut by the trim still never leaks)",
+      "hunter" not in th and len(th) <= 120, th)
 
 # ---------------------------------------------------------------------- C: CLI
 
