@@ -103,7 +103,7 @@ The bump is not cosmetic: Claude Code serves a `github`-sourced plugin from a ca
 
 See [`CHANGELOG.md`](./CHANGELOG.md) for the full release history.
 
-Latest: **v0.12.3 — "Encore"** (the watcher now reports every new AskUserQuestion exactly once, including one raised behind a busy leg shorter than its poll and the second of parallel calls the registry records as one wait)
+Latest: **v0.12.4 — "Nudge"** (a worker left waiting is re-announced as STILL ASK / STILL ATTN until it is answered, and its ASK now quotes the question, credentials redacted)
 
 <!-- The line above is rewritten by /release and is matched by an anchored regex.
      Keep it on its own line and keep the closing paren last — text after that
