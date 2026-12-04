@@ -607,16 +607,42 @@ SECRETS = [
 # - The label may be quoted or two words (the final review, same day): a JSON or
 #   YAML line — `{"password": "x"}` — and `secret key: x`, `API key: x` all
 #   passed verbatim. The label may now close a quote and carry ` key`.
-# - The keyword must stand at a token boundary (start, `_`, `-` or space before
-#   it), or `bypass:` and `compass:` read as passwords and lost the very word a
-#   supervisor would route on. `MYSECRET=` is the price: an identifier that glues
-#   the keyword to a prefix without a separator is not recognised as a label.
+# - The keyword must stand at a token boundary, or `bypass:` and `compass:` read
+#   as passwords and lost the very word a supervisor would route on. A boundary
+#   is a separator (start, `_`, `-`, space, quote), a camelCase hump
+#   (`clientSecret`, `dbPassword`, `authToken`), or an ALL-CAPS identifier, where
+#   any keyword counts (`PGPASSWORD=`, `MYSECRET=`). The first boundary rule alone
+#   shipped for one commit and leaked all of those; the case rules restore them,
+#   and their price — `BYPASS: yes` is redacted — fails safe.
 _KEY = (
     r"(?:pass(?:word|wd|phrase)?|secret|token|api(?:[_-]|\s+)?key|"
     r"access(?:[_-]|\s+)?key|private(?:[_-]|\s+)?key|auth(?:orization)?|cookie|"
     r"session[_-]?id|credentials?)"
 )
-_KEY_AT = re.compile(r"(?i)(?:^|[_\s\"'-])(" + _KEY + r")(?=$|[_\s\"':=-])")
+_KEY_ANY = re.compile(r"(?i)" + _KEY)
+_SEP = "_ \t\"'-"
+
+
+def _label_keys(label):
+    """The credential keywords that stand at a token boundary in `label`."""
+    ident = re.sub(r"[^A-Za-z]", "", label.split(":")[0].split("=")[0])
+    shouting = bool(ident) and ident.isupper()
+    found = []
+    for k in _KEY_ANY.finditer(label):
+        i, j = k.start(), k.end()
+        before = label[i - 1] if i else ""
+        after = label[j] if j < len(label) else ""
+        starts = (
+            not before or before in _SEP or shouting
+            or (before.islower() and label[i].isupper())
+        )
+        ends = (
+            not after or after in _SEP or after in ":=" or shouting
+            or (after.isupper() and label[j - 1].islower())
+        )
+        if starts and ends:
+            found.append(k.group(0))
+    return found
 _WEAK = re.compile(r"(?i)token|auth|session")
 SECRET_KV = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
@@ -635,7 +661,7 @@ def _credential_like(v):
 
 def _kv(m):
     label, sep, value = m.group(1), m.group(2), m.group(3)
-    keys = [k.group(1) for k in _KEY_AT.finditer(label)]
+    keys = _label_keys(label)
     if not keys:
         return m.group(0)  # `bypass:` -- the keyword is inside another word
     weak_only = all(_WEAK.match(k) for k in keys)
