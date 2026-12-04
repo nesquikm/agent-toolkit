@@ -3209,22 +3209,35 @@ the question sat until a human found it. Three groups:
   a torn read end, end and hold the clock respectively (R9, R10, R11). **R3 is the
   incident's own shape**: the registry flickering busy ↔ waiting four times while the
   same `AskUserQuestion` stays open gives **one** `ASK`, and the reminder age keeps
-  climbing across the flickers. R4 and R5 are its limits: a different open call after
-  the flicker is a new `ASK`, and so is a return the transcript cannot identify —
-  suppression needs positive evidence.
+  climbing across the flickers — and so does the backoff (R3c); `--remind` above
+  `--remind-max` is a floor, not undercut (R3d). R4 and R5 are its limits: a different
+  open call after the flicker is a new `ASK`, and so is a return the transcript cannot
+  identify — suppression needs positive evidence. R5b–R5d came from review: a **bare**
+  `ASK` (the call not yet in the transcript) anchors nothing, so after a turn reset the
+  next question gets its own `ASK` (R5b — the first version of the fix swallowed it,
+  and under `--remind 0` lost it outright), while a late copy anchored on a known call
+  is still absorbed (R5c) and a call that is not that copy is not (R5d).
 - **H, hints.** The `ASK` quotes the open question (R6: on the reminder, when the call
   reached the transcript late), names the first of several (H3), and survives a hostile
   question — escape sequences, a newline, eight shapes of credential, 400 characters —
   as one printable line of at most 120 characters with every secret `[redacted]` and
-  the honest parts (a path, a sha) intact (H4, H6). A permission prompt's `ATTN` names
+  the honest parts (a path, a sha) intact (H4, H6). H7 is review's list of 2026-12-04:
+  `Authorization: Bearer <tok>`, env-style labels (`AWS_SECRET_ACCESS_KEY=`,
+  `DB_PASSWORD=`), base64 containing `/`, a token split by a zero-width character —
+  all four leaked from the first version — plus prose it over-redacted (`the token:
+  refresh or access?`), a double quote that could close the hint, and a value straddling
+  the 120-character cut. A permission prompt's `ATTN` names
   the pending tool and **no byte of its arguments** (H1); a session-limit dialog names
   nothing (H2); garbage input costs only the hint (H5).
 - **C, CLI.** The old `<ledger> [poll]` form runs unchanged, the flags parse in either
   spelling and in any position, and every bad value is a usage line with exit 1, never
   a traceback in the notification stream.
 
-**Against v0.12.3's watcher it fails every R, H and C case that expects a `STILL` line, a
-hint or a flag** — the flags alone are a usage error there. That contrast is the check.
+**Against v0.12.3's watcher it fails every case that expects a `STILL` line, a hint or a
+flag.** That watcher reads only the first two arguments and silently ignores the flags
+after them, so the runs go ahead and simply never remind; the import cases record one
+FAIL for the missing functions and carry on to the CLI cases. Against the first version
+of this fix (9e9bd27) it fails exactly R5b and H7a–c. That contrast is the check.
 
 ## 12. Teardown, and proof that nothing leaked
 
