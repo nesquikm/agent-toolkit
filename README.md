@@ -107,7 +107,7 @@ The bump is not cosmetic: Claude Code serves a `github`-sourced plugin from a ca
 
 See [`CHANGELOG.md`](./CHANGELOG.md) for the full release history.
 
-Latest: **v0.12.4 — "Nudge"** (a worker left waiting is re-announced as STILL ASK / STILL ATTN until it is answered, and its ASK now quotes the question, credentials redacted)
+Latest: **v0.13.0 — "Dispatch"** (atk.py runs a whole spawn as one CLI, workers report their own questions through a hook, and the watcher gains --exclude, --sweep, --only-blocking and --for and exits 0 on SIGTERM)
 
 <!-- The line above is rewritten by /release and is matched by an anchored regex.
      Keep it on its own line and keep the closing paren last — text after that
