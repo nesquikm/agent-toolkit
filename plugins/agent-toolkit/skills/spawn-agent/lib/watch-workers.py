@@ -645,13 +645,21 @@ def _label_keys(label):
     return found
 
 
-_WEAK = re.compile(r"(?i)token|auth|session|pass$")
-# `pass` alone is weak too (#38, seen live in v0.12.4): `Cases pass: app-version-gate
-# 11/11` lost the module name, because "pass" is a verb far more often than it is
-# a password label. Its prose value must look SECRET-shaped, which is stricter
-# than `_credential_like`: a hyphenated identifier is ordinary text. `password`,
-# `passwd` and `passphrase` stay strong and always redact.
-_PASS_ONLY = re.compile(r"(?i)pass")
+_WEAK = re.compile(r"(?i)token|auth|session")
+# `pass` is weak ONLY as the bare prose word (#38, seen live in v0.12.4): `Cases
+# pass: app-version-gate 11/11` lost the module name, because "pass" written as
+# a word followed by `: ` is a verb far more often than a password label. Its
+# value must then look SECRET-shaped (see _secret_shaped), which is stricter than
+# `_credential_like`: a hyphenated identifier is ordinary text.
+#
+# Anything else carrying `pass` stays strong and always redacts, as in v0.12.4:
+# an identifier label (`db_pass:`, `DB_PASS:`, `MYSQL_PASS:`, `pass_word:`), a
+# label written without the space (`pass:letmein`) or with one before the colon
+# (`pass : x`), a quoted label, an assignment (`pass=`), and `password`, `passwd`
+# and `passphrase` in every form. The first version of this fix weakened the
+# keyword wherever it was found and leaked every identifier shape above (review
+# of #41, 2026-12-07).
+_BARE_PASS = re.compile(r"(?i)pass:[ \t]+")
 SECRET_KV = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"([A-Za-z0-9_-]*?" + _KEY + r"(?:[A-Za-z0-9_]|\s+key\b)*[\"']?\s*([:=])\s*)"
@@ -673,6 +681,10 @@ def _secret_shaped(v):
     redact; `app-version-gate`, `yes`, `11/11` read as the sentence they are --
     the last two by their length, which the password floor below rules out."""
     v = v.rstrip(".?!)]'\"")
+    # Four or more digits is a PIN, however short: `pass: 1234` must not leak,
+    # while `All pass: 42 tests` keeps its count.
+    if re.fullmatch(r"[0-9]{4,}", v):
+        return True
     return len(v) >= 6 and bool(re.search(r"[0-9]|[^A-Za-z_-]", v))
 
 
@@ -681,13 +693,10 @@ def _kv(m):
     keys = _label_keys(label)
     if not keys:
         return m.group(0)  # `bypass:` -- the keyword is inside another word
-    weak_only = all(_WEAK.match(k) for k in keys)
+    bare_pass = bool(_BARE_PASS.fullmatch(label))
+    weak_only = bare_pass or all(_WEAK.match(k) for k in keys)
     if weak_only and sep == ":" and value[:1] not in "\"'":
-        shaped = (
-            _secret_shaped
-            if all(_PASS_ONLY.fullmatch(k) for k in keys)
-            else _credential_like
-        )
+        shaped = _secret_shaped if bare_pass else _credential_like
         if not re.match(r"(?i)(?:bearer|basic|token)\s", value) and not shaped(value):
             return m.group(0)
     # Sentence punctuation the value swallowed goes back, so the hint still reads
@@ -1244,9 +1253,16 @@ def same_question(waits, name, qid, asked):
     return False
 
 
-def answer_landed(mark, still, answered_ask, tx_ms):
-    """Is this `input needed` wait one the transcript shows already answered?"""
-    if mark is None or tx_ms is None or still or not answered_ask:
+def answer_landed(mark, still, answered_ask, tx_ms, pending=()):
+    """Is this `input needed` wait one the transcript shows already answered?
+
+    `pending` is every other tool call still without a result. Any one of them
+    blocks the verdict: every `input needed` measured so far is an
+    AskUserQuestion, but a future dialog registering the same way (an MCP
+    elicitation, say) would sit on a call of its own, and a mid-wait transcript
+    write must not be able to hide it behind an earlier answered question.
+    """
+    if mark is None or tx_ms is None or still or pending or not answered_ask:
         return False
     mark_ms = mark if mark > 1e11 else mark * 1000.0
     # The same plausibility rule wait_age applies: a mark in the future or more
@@ -1431,10 +1447,10 @@ def main():
                 reminders.pop(name, None)  # idle ends every wait
             qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
-                qid, asked, still, hint, _, answered_ask, tx_ms = open_question(
+                qid, asked, still, hint, pending, answered_ask, tx_ms = open_question(
                     sources.get(name), dead_asks.get(name, ())
                 )
-                if answer_landed(mark, still, answered_ask, tx_ms):
+                if answer_landed(mark, still, answered_ask, tx_ms, pending):
                     # The transcript moved on past an answered question; see
                     # STALE_MARGIN_MS. No ASK, no STILL ASK, no clock.
                     state = "busy"

@@ -3230,9 +3230,13 @@ the question sat until a human found it. Three groups:
   the pending tool and **no byte of its arguments** (H1); a session-limit dialog names
   nothing (H2); garbage input costs only the hint (H5). **H9 is #38's live sentence**:
   `Cases pass: app-version-gate 11/11` was printed as `Cases pass: [redacted] 11...`.
-  A bare `pass:` written as prose now redacts only a secret-shaped value, meaning one
-  with a digit or a symbol beyond `-` and `_`. `password:`, `passwd:`, `pass=` and any
-  quoted value still always redact.
+  `pass` is weak only as the bare prose word `pass: `, and then only a secret-shaped
+  value is redacted: four or more digits (a PIN), or one with a digit or a symbol beyond
+  `-` and `_`. Every other shape stays strong, as in v0.12.4: identifier labels
+  (`db_pass:`, `DB_PASS:`, `MYSQL_PASS:`, `pass_word:`), the unspaced `pass:letmein`,
+  `pass : x`, quoted labels, `pass=`, and `password`, `passwd` and `passphrase`. The
+  first version of the fix leaked every identifier shape. Review caught that, and H9
+  now lists each one.
 - **R14, an answered question is not a wait (#39).** In the live case the registry
   still said `input needed` after the answer, and a `STILL ASK` quoted the answered
   question. The rule now: when the transcript was written at least 2 s after the
@@ -3241,7 +3245,11 @@ the question sat until a human found it. Three groups:
   and its clock is dropped, and the later `DONE` still arrives (R14). R14b is the
   control: a registry *ahead* of the transcript on a new question is still an `ASK`,
   because a new call's `tool_use` lands before the registry's `waiting`, and in the
-  gap nothing is written to the file. R14c pins what #39 guessed, that an empty
+  gap nothing is written to the file. R14d is the other guard from review: any
+  other tool call still open blocks the verdict, so that a future dialog that
+  registers as `input needed` without being an `AskUserQuestion` cannot be hidden
+  behind an earlier answer. A copy of the watcher with that guard removed fails R14d
+  alone. R14c pins what #39 guessed, that an empty
   `waitingFor` is never an `ASK` or a `STILL ASK`. It never was: the replay of the live
   transcript showed the worker as `busy` while its background agent ran, not
   `waiting`.

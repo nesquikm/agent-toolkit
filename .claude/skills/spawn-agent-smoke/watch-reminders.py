@@ -348,6 +348,20 @@ r.reg("waiting", "input needed", ms_now()); hold(1.0)
 match("R14b registry ahead of the transcript -> the new wait is still an ASK", r.finish(),
       [ASK + SQ("First?"), ASK])
 
+# R14d. Review of #41: another tool call still open blocks the verdict. A dialog
+#       registering as `input needed` that is not an AskUserQuestion would sit
+#       on a call of its own; a later transcript write must not hide it behind
+#       the earlier, answered question.
+r = Rig(args=("--remind", "3", "--remind-max", "3"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("g1", "Earlier?")); r.tx_line(result("g1"))
+r.tx_line(tool_use("x1", "mcp__srv__elicit", {"q": "x"}))
+m = ms_now(); r.reg("waiting", "input needed", m); hold(2.4)
+r.tx_line(prompt("a peer message lands mid-wait")); hold(1.4)
+got = r.finish()
+check("R14d an open non-Ask call -> the wait is still reported and reminded",
+      bool(got) and got[0].startswith("ASK  " + NAME) and any(g.startswith("STILL ASK") for g in got), got)
+
 # R14c. An empty or missing waitingFor (what #39 guessed a background agent
 #       writes) is never an ASK and never a STILL ASK.
 r = Rig()
@@ -515,6 +529,19 @@ h9 = [
     ("Set pass=hunter2?", "hunter2", None),
     ("The password: correcthorse?", "correcthorse", None),
     ("passwd: abcdefgh?", "abcdefgh", None),
+    # Review of #41: identifier labels and unspaced forms stay strong, as in
+    # v0.12.4 -- the first version of the fix leaked every one of these.
+    ("db_pass: letmein", "letmein", "db_pass: [redacted]"),
+    ("DB_PASS: hunter", "hunter", None),
+    ("MYSQL_PASS: letmein", "letmein", None),
+    ("user_pass: abcdefgh", "abcdefgh", None),
+    ("pass_word: letmein", "letmein", None),
+    ("pass:letmein", "letmein", None),
+    ("pass : letmein", "letmein", None),
+    ('{"pass": "letmein"}', "letmein", None),
+    # Four or more digits after a bare `pass:` is a PIN; a small count is prose.
+    ("pass: 1234", "1234", "pass: [redacted]"),
+    ("All pass: 42 tests", None, "All pass: 42 tests"),
 ]
 bad = []
 for text, leak, keep in h9:
