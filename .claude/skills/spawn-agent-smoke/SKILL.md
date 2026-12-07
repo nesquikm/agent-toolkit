@@ -3411,7 +3411,7 @@ parser, not the feature. That contrast is the check.
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and forty-three `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and forty-four `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3427,9 +3427,11 @@ caller. Nothing is placed and no worker starts.
   sidecar, another run's claim over rows, and another run's claim over an empty
   ledger. L4 is allowed and leaves the files unchanged.
 - **D, the launch.** For both hosts and all four variants, the dry-run launch must
-  equal the launch line read out of `cmux.md` / `herdr.md` themselves, with the
-  variables substituted. The CLI cannot drift from the documented line without
-  this failing.
+  match the launch line read out of `cmux.md` / `herdr.md` themselves, with the
+  variables substituted, **token for token** (`shlex.split` on both sides). They
+  are not compared byte for byte: `atk.py` shlex-quotes each value where the host
+  files double-quote it. The CLI cannot drift from the documented line without this
+  failing.
 - **B1–B5, close's B15 logic,** on a real tree of sleepers: a parent, two children,
   and a double-forked grandchild that ends up under pid 1. The walk finds the
   parent and both children, and not the escaped grandchild. Every walked process is
@@ -3440,7 +3442,8 @@ caller. Nothing is placed and no worker starts.
   B6 checks that none of it is left running.
 - **R1–R8, one case per must-fix from #45's review:**
   - R1, R1b: a symlink that resolves to shell syntax, and a `!`, are refused.
-  - R2: `key` forces only on `waiting`.
+  - R2: `key` forces a page key on `waiting`. Any other key on `waiting` is forced
+    only after a screen read shows the dialog cursor. Nothing is forced otherwise.
   - R3–R3c: `key` and `answer` refuse a foreign or missing `.owner` before any
     host call.
   - R4: the `--row` alternation is grouped and tested on the cursor line only.
@@ -3449,6 +3452,8 @@ caller. Nothing is placed and no worker starts.
     These cases run against a fake `herdr` on `PATH`.
   - R7: `ready` refuses an empty pid.
   - R8: `close` refuses an alive but unregistered worker, found by its minted id.
+  - R9: 8 parallel appends of one name write exactly one row. The name is
+    re-checked inside the append lock.
 
 **Mutations.** Each fix was reverted on its own, and each reversion fails its case:
 
@@ -3463,6 +3468,7 @@ caller. Nothing is placed and no worker starts.
 | tab close always | R6b, R6c |
 | empty pid pinned | R7 |
 | no live-carrier check | R8 |
+| no name re-check under the append lock | R9 |
 
 **It cleans up after itself on any exit.** Process trees start in their own session
 and are killed by group. A double-forked grandchild keeps the group after pid 1

@@ -275,12 +275,13 @@ check("R1b a path with ! (history expansion in the typed shell) -> refused", rc 
 
 # 2. key forces only on a waiting worker; answer forces after reading the dialog
 rc, out, err = py("import atk, cmux_backend as c\n"
-                  "print(atk.key_force('waiting'), atk.key_force('idle'), atk.key_force('busy'))\n"
+                  "print(atk.key_mode('waiting', 'pageup'), atk.key_mode('waiting', 'enter'), "
+                  "atk.key_mode('idle', 'enter'), atk.key_mode('busy', 'pagedown'))\n"
                   "print(' '.join(c.send_key_args('surface:9', 'enter', False)))\n"
                   "print(' '.join(c.send_key_args('surface:9', 'enter', True)))")
 lines = out.splitlines()
-check("R2 key: --force only when waiting, and never otherwise",
-      rc == 0 and lines[:1] == ["True False False"] and "--force" not in lines[1] and "--force" in lines[2], out + err)
+check("R2 key: page keys force on waiting, other keys read the screen first, never force otherwise",
+      rc == 0 and lines[:1] == ["force read plain plain"] and "--force" not in lines[1] and "--force" in lines[2], out + err)
 
 # 3. key and answer refuse a ledger whose .owner is not this session's
 LED2 = os.path.join(tmp, "spawn-agent", SLOT + ".tsv")
@@ -377,6 +378,17 @@ open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
 rc, out, err = atk("close", "w8")
 check("R8 close: alive but unregistered -> refused without --busy-ok",
       bool(me) and rc == 1 and "not registered" in err and carrier.poll() is None, err or out)
+
+# c. a name appended under the lock is never appended twice
+LED4 = os.path.join(tmp, "dup", "led.tsv")
+os.makedirs(os.path.dirname(LED4))
+open(LED4, "w").close()
+code = ("import atk, sys\nprint(atk.append_row(sys.argv[1], ['twin', 'A', 'B', 'spawned', sys.argv[2], '-', 'cmux']))")
+ps = [subprocess.Popen([sys.executable, "-c", pre + code, LED4, "S%d" % i], stdout=subprocess.PIPE, text=True)
+      for i in range(8)]
+wins = [p.communicate()[0].strip() for p in ps]
+check("R9 8 parallel appends of one name -> exactly one row, exactly one True",
+      sum(1 for l in open(LED4) if l.startswith("twin\t")) == 1 and wins.count("True") == 1, wins)
 
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)

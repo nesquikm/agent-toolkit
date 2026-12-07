@@ -117,9 +117,15 @@ def ledger_lock(ledger):
 
 
 def append_row(ledger, row):
+    """Append under the lock, re-checking the name there: two parallel spawns of
+    one name both pass the earlier check, and peer.py cannot see either until it
+    registers (#45 re-check, c). Returns False, writing nothing, on a duplicate."""
     with ledger_lock(ledger):
+        if any(r and r[0] == row[0] for r in read_rows(ledger)):
+            return False
         with open(ledger, "a") as fh:
             fh.write("\t".join(row) + "\n")
+    return True
 
 
 def update_rows(ledger, fn):
@@ -277,7 +283,14 @@ def cmd_spawn(a):
     l1, l2 = b.place(rows, repo, a.name)
     # The row is on disk before anything is launched, so a crash between here and
     # readiness still leaves a slot this run can find and close.
-    append_row(ledger, [a.name, l1, l2, "spawned", sid, "-", b.NAME])
+    if not append_row(ledger, [a.name, l1, l2, "spawned", sid, "-", b.NAME]):
+        # Lost the race to a parallel spawn of the same name. The slot just placed
+        # holds a bare shell and nothing else: close it (never forced) and refuse.
+        try:
+            b.close(l1, lambda: False)
+        except Exception as e:
+            say("atk spawn: could not close the slot just placed (%s): %s" % (l1, e))
+        raise Refuse("a parallel spawn wrote a row named %s first" % a.name)
     b.launch(l1, repo, a.name, sid, extra, env)
     print("%s %s %s" % (a.name, l1, sid))
     return 0
@@ -332,11 +345,21 @@ def ours(ledger, name):
     return status
 
 
-def key_force(status):
+PAGE_KEYS = ("pageup", "pagedown")
+
+
+def key_mode(status, key):
     """cmux refuses keys to a surface with an open dialog; --force overrides that,
-    and also types over a draft. So force only when the registry says the worker
-    is waiting -- the one state the refusal is about (cmux.md, Keystrokes)."""
-    return status == "waiting"
+    and also types over a draft. cmux.md's Keystrokes table, as code:
+      "plain" -- not waiting: never force; a refusal means re-read and decide again.
+      "force" -- waiting, and a page key: selects nothing, the registry state is
+                 the license (the dialog may be what scrolled out of view).
+      "read"  -- waiting, any other key: force only after a screen read shows the
+                 dialog's cursor row (#45 re-check, b). `answer` does this with the
+                 question and row checked too, and is the way to select."""
+    if status != "waiting":
+        return "plain"
+    return "force" if key in PAGE_KEYS else "read"
 
 
 def highlighted(screen, row):
@@ -353,7 +376,13 @@ def cmd_key(a):
     l1 = row_for(ledger, a.name)[1]
     status = ours(ledger, a.name)
     occupant_ok(b, ledger, a.name, l1)
-    b.send_key(l1, a.key, force=key_force(status))
+    mode = key_mode(status, a.key)
+    if mode == "read":
+        rows = [l for l in b.screen(l1).splitlines() if "❯" in l]
+        if not rows:
+            raise Refuse("%s is waiting but no dialog cursor is on screen; read it, or use answer" % a.name)
+        say("atk key: dialog cursor on %r; sending %s" % (rows[-1].strip(), a.key))
+    b.send_key(l1, a.key, force=mode != "plain")
     time.sleep(a.wait)
     print("\n".join(b.screen(l1).splitlines()[-a.lines:]))
     return 0
