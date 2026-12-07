@@ -3405,6 +3405,87 @@ case fails except the X4b control** (8 of 16), because that watcher rejects each
 flag as a usage error. The C cases pass there for the same reason, so they guard the
 parser, not the feature. That contrast is the check.
 
+## 13. The scripted CLI — `atk.py` — *synthetic, and one live run*
+
+```bash
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
+```
+
+PASS is **exit 0** and forty-three `PASS` lines ending in `FAILURES: 0`. Run it from
+inside a Claude Code session, because the ledger cases need `me.py` to name the
+caller. Nothing is placed and no worker starts.
+
+- **G1–G12, the guards.** `spawn --dry-run` runs under a fake caller slot and a
+  scratch `TMPDIR`. The cases cover:
+  - a bad name, a non-repo, and a path that would break the typed line's quoting;
+  - `--root` with a repo outside it, a symlink escaping it, and a root reached
+    through a link;
+  - `--config-dir` that is missing, unswept, or swept through `CLAUDE_CONFIG_DIR`;
+  - herdr with `--config-dir`;
+  - no host, and a bad subcommand.
+- **L1–L4, the setup block's ledger checks:** a foreign format, rows with no
+  sidecar, another run's claim over rows, and another run's claim over an empty
+  ledger. L4 is allowed and leaves the files unchanged.
+- **D, the launch.** For both hosts and all four variants, the dry-run launch must
+  equal the launch line read out of `cmux.md` / `herdr.md` themselves, with the
+  variables substituted. The CLI cannot drift from the documented line without
+  this failing.
+- **B1–B5, close's B15 logic,** on a real tree of sleepers: a parent, two children,
+  and a double-forked grandchild that ends up under pid 1. The walk finds the
+  parent and both children, and not the escaped grandchild. Every walked process is
+  signalled and gone. A live pid recorded with the wrong start time is skipped and
+  survives, and so do pid 1 and the harness itself. The grandchild is listed as
+  `ORPHAN?` and is still alive afterwards.
+
+  B6 checks that none of it is left running.
+- **R1–R8, one case per must-fix from #45's review:**
+  - R1, R1b: a symlink that resolves to shell syntax, and a `!`, are refused.
+  - R2: `key` forces only on `waiting`.
+  - R3–R3c: `key` and `answer` refuse a foreign or missing `.owner` before any
+    host call.
+  - R4: the `--row` alternation is grouped and tested on the cursor line only.
+  - R5: 8 appenders and 8 rewriters run in parallel and lose no row.
+  - R6–R6c: herdr closes the tab only when the worker's pane is alone in it.
+    These cases run against a fake `herdr` on `PATH`.
+  - R7: `ready` refuses an empty pid.
+  - R8: `close` refuses an alive but unregistered worker, found by its minted id.
+
+**Mutations.** Each fix was reverted on its own, and each reversion fails its case:
+
+| reverted | fails |
+| --- | --- |
+| start-time comparison in `reap` | B2, B3 |
+| realpath check | R1 |
+| key forces always | R2 |
+| no ownership check in `key` | R3, R3c |
+| ungrouped `--row` | R4 |
+| no ledger lock | R5 |
+| tab close always | R6b, R6c |
+| empty pid pinned | R7 |
+| no live-carrier check | R8 |
+
+**It cleans up after itself on any exit.** Process trees start in their own session
+and are killed by group. A double-forked grandchild keeps the group after pid 1
+adopts it, so the group kill takes it too. `atexit` handles a pass, a failure, an
+exception or Ctrl-C, and SIGTERM and SIGHUP are turned into a normal exit. A SIGTERM
+sent while the B-case tree was up left nothing running and no scratch directory.
+
+**The live half** follows `spawn-agent`'s rules for a minted worker:
+- `spawn` and `ready`, then a task that starts a background `sleep` and asks one
+  question.
+- `answer` the question, and run `key escape`.
+- `close` must refuse while the registry reads `shell`, which is the background
+  shell. Then `close --busy-ok` must report the proven descendants it signalled.
+- Afterwards, no process carries the minted id, and the `sleep` is gone.
+
+Measured on cmux on 2026-12-07: `signalled 2 proven descendant(s)`, no `ORPHAN?`
+lines, and the surface was gone. A second run checked the review fixes live:
+- `answer` with a `--row` the cursor was not on was refused.
+- `answer` on an idle worker was refused.
+- `key` on the idle worker was sent without `--force`.
+- `close` signalled 2 proven descendants and nothing was left. On this CLI the background shell stayed in
+claude's tree (its ppid was claude). herdr is synthetic only (#43).
+
 ## 12. Teardown, and proof that nothing leaked
 
 **Stopping the watcher first is deliberate, and it costs you the `GONE` lines.** Closing

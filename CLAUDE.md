@@ -23,6 +23,7 @@ plugins/agent-toolkit/                   → The plugin (the only thing that shi
     └── spawn-agent/                     → /agent-toolkit:spawn-agent
         ├── SKILL.md                     → the host-agnostic core; contains NO terminal commands
         ├── lib/                         → host-agnostic, used by every host
+        │   ├── atk.py                   → spawn / ready / key / answer / close as one CLI
         │   ├── me.py                    → this session's own name / address / sessionId
         │   ├── occupant.py              → is our worker still the one in that slot?
         │   ├── owned.py                 → ledger row → a session this run PROVABLY spawned
@@ -32,6 +33,8 @@ plugins/agent-toolkit/                   → The plugin (the only thing that shi
         └── hosts/                       → one file per terminal; you read exactly one
             ├── cmux.md                  → placement, launch, keys, close — cmux
             ├── cmux-surface.py          → cmux surface ref ↔ uuid, pane, tty
+            ├── cmux_backend.py          → atk.py's cmux commands (transcribed from cmux.md)
+            ├── herdr_backend.py         → atk.py's herdr commands (transcribed from herdr.md)
             └── herdr.md                 → the same, for herdr (needs no resolver script)
 .claude/skills/                          → this repo's own skills; NOT shipped
 ├── release/                             → /release — the release ceremony

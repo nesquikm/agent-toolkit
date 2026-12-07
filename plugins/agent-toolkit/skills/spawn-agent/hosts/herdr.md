@@ -32,6 +32,9 @@ Ids are opaque and you must not pattern-match them. A freshly started server her
 came up as workspace **`w9`**, not `w1`. Ids are **not reused**: closing `w9:t3` /
 `w9:p4` and creating again produced `w9:t4` / `w9:p5`.
 
+**Scripted:** `lib/atk.py` runs this file's placement, launch, key, screen and close
+through `hosts/herdr_backend.py`. See "The same steps, scripted" in `SKILL.md`.
+
 ## 1. Bind the caller's slot
 
 herdr nests the opposite way to cmux: a **tab** contains **panes**. The slot is the
