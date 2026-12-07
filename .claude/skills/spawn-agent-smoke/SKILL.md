@@ -3228,7 +3228,23 @@ the question sat until a human found it. Three groups:
   refresh or access?`), a double quote that could close the hint, and a value straddling
   the 120-character cut. H8 is the final reviewer's: a quoted label (`{"password": "…"}`), a two-word one (`secret key:`, `API key:`) — both leaked — punctuation the value swallowed, and `bypass:` read as a password. A permission prompt's `ATTN` names
   the pending tool and **no byte of its arguments** (H1); a session-limit dialog names
-  nothing (H2); garbage input costs only the hint (H5).
+  nothing (H2); garbage input costs only the hint (H5). **H9 is #38's live sentence**:
+  `Cases pass: app-version-gate 11/11` was printed as `Cases pass: [redacted] 11...`.
+  A bare `pass:` written as prose now redacts only a secret-shaped value, meaning one
+  with a digit or a symbol beyond `-` and `_`. `password:`, `passwd:`, `pass=` and any
+  quoted value still always redact.
+- **R14, an answered question is not a wait (#39).** In the live case the registry
+  still said `input needed` after the answer, and a `STILL ASK` quoted the answered
+  question. The rule now: when the transcript was written at least 2 s after the
+  registry's `statusUpdatedAt`, holds no unanswered `AskUserQuestion`, and holds one
+  answered this turn, the worker counts as working. It gets no `ASK`, no `STILL`,
+  and its clock is dropped, and the later `DONE` still arrives (R14). R14b is the
+  control: a registry *ahead* of the transcript on a new question is still an `ASK`,
+  because a new call's `tool_use` lands before the registry's `waiting`, and in the
+  gap nothing is written to the file. R14c pins what #39 guessed, that an empty
+  `waitingFor` is never an `ASK` or a `STILL ASK`. It never was: the replay of the live
+  transcript showed the worker as `busy` while its background agent ran, not
+  `waiting`.
 - **C, CLI.** The old `<ledger> [poll]` form runs unchanged, the flags parse in either
   spelling and in any position, and every bad value is a usage line with exit 1, never
   a traceback in the notification stream.
@@ -3237,7 +3253,8 @@ the question sat until a human found it. Three groups:
 flag.** That watcher reads only the first two arguments and silently ignores the flags
 after them, so the runs go ahead and simply never remind; the import cases record one
 FAIL for the missing functions and carry on to the CLI cases. Against the first version
-of this fix (9e9bd27) it fails exactly R5b and H7a–c. That contrast is the check.
+of this fix (9e9bd27) it fails exactly R5b and H7a–c. Against v0.12.4 it fails exactly
+R14 and H9, and passes the R14b and R14c controls. That contrast is the check.
 
 ## 12. Teardown, and proof that nothing leaked
 

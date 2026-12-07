@@ -319,6 +319,45 @@ got = r.finish()
 check("R13 cap 1 s over 5.6 s -> 5 STILL ATTN (+-1)",
       got[:1] == ["ATTN " + NAME] and 4 <= sum(g.startswith("STILL ATTN") for g in got) <= 6, got)
 
+# R14. #39, seen live on 2026-12-04: the question was answered and the worker had
+#      moved on, but the registry still said `input needed` -- and a STILL ASK
+#      quoted the answered question. When the transcript, written well after the
+#      registry's wait began, shows that question answered and nothing else open,
+#      the wait is over: no STILL, and the DONE still comes.
+r = Rig(args=("--remind", "3", "--remind-max", "3"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("c1", "Can I commit YVWA7Y (be-cors)?"))
+m = ms_now(); r.reg("waiting", "input needed", m); hold(0.6)
+r.tx_line(result("c1")); hold(2.0)  # answered; the registry has not caught up
+r.tx_line(tool_use("b1", "Bash", {"command": "git commit"})); r.tx_line(result("b1"))
+hold(2.6)  # past --remind: a reminder here would be the #39 line
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.reg("idle", mark=ms_now())
+match("R14 answered question, registry stale -> ASK, no STILL, DONE", r.finish(),
+      [ASK + SQ("Can I commit YVWA7Y (be-cors)?"), DONE])
+
+# R14b. The control: the registry is AHEAD of the transcript on a new question --
+#       q1 answered, the worker waits again, and nothing is written after the
+#       new wait began. No evidence the wait is over, so it is reported.
+r = Rig(args=("--remind", "30"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("d1", "First?"))
+r.reg("waiting", "input needed", ms_now()); hold(0.6)
+r.tx_line(result("d1")); r.reg("busy", mark=ms_now()); hold(2.5)
+r.reg("waiting", "input needed", ms_now()); hold(1.0)
+match("R14b registry ahead of the transcript -> the new wait is still an ASK", r.finish(),
+      [ASK + SQ("First?"), ASK])
+
+# R14c. An empty or missing waitingFor (what #39 guessed a background agent
+#       writes) is never an ASK and never a STILL ASK.
+r = Rig()
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.tx_line(prompt("go")); r.tx_line(ask_use("e1", "Old?")); r.tx_line(result("e1"))
+r.reg("waiting", "", ms_now()); hold(1.4)
+got = r.finish()
+check("R14c empty waitingFor -> no ASK, no STILL ASK", bool(got) and not
+      [g for g in got if g.startswith("ASK") or g.startswith("STILL ASK")], got)
+
 # -------------------------------------------------------------------- H: hints
 
 # H1. A permission prompt names the pending tool -- and NEVER its arguments.
@@ -461,6 +500,28 @@ for text, leak, keep in h8:
     if (leak and leak in out) or (keep and keep not in out) or not out:
         bad.append((text, out))
 check("H8 quoted and two-word labels redact; punctuation and plain words survive", not bad, bad)
+
+# H9. #38, seen live in v0.12.4: `pass` is a verb far more often than a label.
+#     The worker's own sentence must survive; a secret-shaped value after a bare
+#     `pass:` and every stronger label must still redact.
+live38 = ("GHX83X (app-version-gate: forced update) is built and its gate passes. "
+          "kit verify is green. Cases pass: app-version-gate 11/11")
+h9 = [
+    (live38, None, "Cases pass: app-version-gate 11/11"),
+    ("All tests pass: yes, ship?", None, "pass: yes, ship?"),
+    ("PASS: app-version-gate", None, "PASS: app-version-gate"),
+    ("Login with pass: hunter2x9?", "hunter2x9", "pass: [redacted]"),
+    ("db pass='quoted'?", "quoted", None),
+    ("Set pass=hunter2?", "hunter2", None),
+    ("The password: correcthorse?", "correcthorse", None),
+    ("passwd: abcdefgh?", "abcdefgh", None),
+]
+bad = []
+for text, leak, keep in h9:
+    out = ww.safe_hint(text, 1000) or ""
+    if (leak and leak in out) or (keep and keep not in out) or not out:
+        bad.append((text, out))
+check("H9 #38: `Cases pass: <module>` survives; secret-shaped and strong labels redact", not bad, bad)
 
 straddle = "x" * 105 + " password=hunter2secretvalue"
 th = ww.safe_hint(straddle) or ""
