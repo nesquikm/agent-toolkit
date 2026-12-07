@@ -206,6 +206,7 @@ for label, args in [
     ("switch given a value", ("led", "--only-blocking=1")),
     ("empty exclude", ("led", "--exclude", ",")),
     ("exclude without value", ("led", "--exclude")),
+    ("exclude swallowing the next flag", ("led", "--exclude", "--sweep", "600")),
     ("negative sweep", ("led", "--sweep", "-1")),
     ("nan for", ("led", "--for", "nan")),
     ("for too long", ("led", "--for", str(8 * 86400))),

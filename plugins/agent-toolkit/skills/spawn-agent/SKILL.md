@@ -1200,9 +1200,11 @@ catch a lost `ASK`.
 ```bash
 python3 -u "${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/watch-workers.py" \
     "${TMPDIR:-/tmp}/spawn-agent/<CALLER_SLOT>.tsv" \
-    --only-blocking --sweep 600 --for 1740 \
-    --exclude <parked-worker>        # optional; repeatable, or a comma list
+    --only-blocking --sweep 600 --for 1740
 ```
+
+To leave out a worker you have parked on purpose, add `--exclude <name>` to that line
+(repeatable, or a comma list).
 
 - `--only-blocking` drops `DONE`, `CLEAR` and `GONE`. Collect results from replies and
   the ledger instead.

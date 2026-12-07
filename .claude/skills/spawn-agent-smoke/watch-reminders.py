@@ -550,6 +550,14 @@ h9 = [
     # Short letter+digit values are password-shaped too (review nit on #41).
     ("pass: Pa55", "Pa55", "pass: [redacted]"),
     ("wifi pass: abc1?", "abc1", None),
+    # The accepted price of the rule above (review of #42): short IDs and units
+    # right after a bare `pass:` redact too. Known and pinned, not a surprise.
+    ("Gates pass: KC11", "KC11", "Gates pass: [redacted]"),
+    ("All pass: 120s total", "120s", None),
+    ("Tests pass: v1.2 ok", "v1.2", None),
+    ("Checks pass: 3m12s", "3m12s", None),
+    # ...and the line itself: three characters is below the floor.
+    ("Gate pass: C07", None, "Gate pass: C07"),
 ]
 bad = []
 for text, leak, keep in h9:

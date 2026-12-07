@@ -719,6 +719,9 @@ def _secret_shaped(v):
     # Letters AND digits together, from four characters up, is a password shape
     # (`Pa55`, `abc1`) however short -- review nit on #41. `11/11` has no letter
     # and `42` is two characters, so a count still reads as the sentence it is.
+    # The price, accepted on purpose (secrets first): short IDs and units right
+    # after a bare `pass:` redact too -- `KC11`, `120s`, `v1.2`, `3m12s`. A
+    # three-character `C07` survives. H9 pins both sides of that line.
     if len(v) >= 4 and re.search(r"[A-Za-z]", v) and re.search(r"[0-9]", v):
         return True
     return len(v) >= 6 and bool(re.search(r"[0-9]|[^A-Za-z_-]", v))
@@ -1366,6 +1369,12 @@ def parse_args(argv):
                     sys.exit(USAGE)
                 val = argv[i]
             if key == "--exclude":
+                # A value that looks like a flag is a flag whose name went
+                # missing: `--exclude --sweep 600` would otherwise exclude a
+                # worker called `--sweep`, read 600 as the poll interval and
+                # switch the sweep off, all without a word.
+                if val.startswith("-"):
+                    sys.exit(USAGE)
                 names = [n.strip() for n in val.split(",") if n.strip()]
                 if not names:
                     sys.exit(USAGE)
@@ -1471,8 +1480,8 @@ def main():
         finally:
             os._exit(0)
 
+    seen_ever = set()  # before the handler, which reads it
     signal.signal(signal.SIGTERM, on_term)
-    seen_ever = set()
     next_sweep = time.monotonic() + sweep if sweep else None
 
     seen = {}
@@ -1511,12 +1520,15 @@ def main():
             )
             return
         names = wanted(ledger)
+        excluded = 0
         if names and exclude:
             # Dropped before anything reads them, so an excluded row is exactly a
             # row that is not in the ledger: no lines, no state, and no credit
             # toward "something matched" -- a watcher whose every row is excluded
             # is deaf, and says so like any other.
-            names = {n: v for n, v in names.items() if n not in exclude}
+            kept = {n: v for n, v in names.items() if n not in exclude}
+            excluded = len(names) - len(kept)
+            names = kept
         if names:
             now, torn, paths, notes, sources, marks, kinds = snapshot(names, paths)
         else:
@@ -1527,6 +1539,8 @@ def main():
         elif deaf_since is not None and time.monotonic() - deaf_since >= WARN_AFTER:
             if names is None:
                 out(f"WARN ledger unreadable, watching nothing: {ledger}")
+            elif not names and excluded:
+                out(f"WARN all {excluded} row(s) excluded, watching nothing: {ledger}")
             elif not names:
                 # Zero rows is its own case: "none match" reads as a mismatch,
                 # and there is nothing here to mismatch.
@@ -1706,7 +1720,9 @@ def main():
             reminders.pop(name, None)
             del misses[name]
 
-        time.sleep(poll)
+        # Never sleep past --for: with a long poll the EXPIRE line would land
+        # after the Monitor's own timeout, where nobody reads it.
+        time.sleep(min(poll, max(0.0, expire - (time.monotonic() - armed))) if expire else poll)
 
 
 if __name__ == "__main__":

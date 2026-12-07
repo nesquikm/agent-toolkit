@@ -3293,14 +3293,14 @@ a question raised after that went unseen until a manual sweep. Three groups:
   watcher stopped after <age> (--for), <n> worker(s) seen; re-arm` (E1). A SIGTERM, which
   is how a Monitor ends a watch, prints `EXPIRE watcher killed after …` before the watcher
   dies (E2). `--only-blocking` never hides it, because re-arming is the action (E3).
-- **C, the CLI.** A switch given a value, an empty `--exclude`, a negative `--sweep`, a
+- **C, the CLI.** A switch given a value, an empty `--exclude`, an `--exclude` that would swallow the next flag, a negative `--sweep`, a
   `nan` or out-of-range `--for`: each is a usage line with exit 1, never a traceback.
 
 **The other harnesses ignore EXPIRE on purpose.** They terminate their watcher with
 SIGTERM, which now prints that line, and they test worker lines, so 11g's and 11h's
 teardown drops it. The 11d–11f blocks end their watcher with SIGKILL instead, so their
 documented output stays line for line what it was. **Against v0.12.4's watcher every X and E
-case fails except the X4b control** (9 of 15), because that watcher rejects each new
+case fails except the X4b control** (8 of 16), because that watcher rejects each new
 flag as a usage error. The C cases pass there for the same reason, so they guard the
 parser, not the feature. That contrast is the check.
 
