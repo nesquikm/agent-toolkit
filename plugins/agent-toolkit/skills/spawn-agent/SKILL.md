@@ -597,6 +597,18 @@ anything. Every `SendMessage` on the machine then asks, in both directions,
 indefinitely. Measured 2026-09-16 against the shipped hook: ledger present and sidecar
 present, silent; ledger deleted and sidecar stranded, `ask`.
 
+**A third thing lives beside it: the events directory, `${LEDGER%.tsv}.events/`** —
+same substitution rule, `.tsv` replaced, never appended. Nothing in the setup block
+creates it. Every launch line in the host file sets `AGENT_TOOLKIT_EVENTS` to that
+path, and the plugin's own hook (`lib/worker-event.py`, wired in `hooks/hooks.json`)
+writes one JSON line per question into `<sessionId>.jsonl` there: when an
+`AskUserQuestion` opens, when it is answered, and when the session starts. The record
+holds the question and its header, and never the options or the answer. A session
+launched without the variable, which means every session a human started, makes the
+hook exit at once without writing anything. The watcher reads the directory if it
+exists (see `ASK` under the watcher's signals), and teardown deletes it with the
+ledger.
+
 
 ```
 name <tab> loc1 <tab> loc2 <tab> state <tab> session_id <tab> pid <tab> host
@@ -1368,6 +1380,18 @@ are worker signals** — one named worker, one state change:
   record had left `waiting` before the `send-key` call even returned; what lags is the line, by up to one poll plus its
   delivery to you, and a question answered inside that window still gets its `ASK`.
   Read the screen before answering, as "Answer a blocked worker" already says.
+  **The worker also reports its own questions, so the poll is the fallback.** A
+  worker launched with the host file's line writes a `pre` event when its
+  `AskUserQuestion` opens and a `post` event when the answer lands, each keyed by the
+  call's `tool_use_id` (the ledger section has the path). The `pre` hook fires about
+  10 ms before the registry says `waiting` (measured 2026-12-07). The watcher reports
+  every open `pre` it has not yet reported as an `ASK`, even when no poll ever saw the
+  registry in `waiting`. When the registry's `waiting` arrives for that same call, it
+  prints nothing, so one question is still one `ASK`. A `post` newer than the wait
+  ends it, even while the registry is still catching up. An open `pre` is retired once
+  the worker is seen idle afterwards, or once the session restarts (a `start` event),
+  so a question cancelled by Esc or `/clear` does not hang around. With no events
+  directory at all, the watcher behaves exactly as it did before.
 - `ATTN <name>` — suspended on anything else a human must clear: a permission
   prompt, a plan approval, a held peer message, a Claude Code dialog. Not an
   ending either.
@@ -1625,6 +1649,16 @@ worker's state. It is the watcher reporting on *itself*.
   `DONE`, `ASK`, `ATTN`, `CLEAR` and `GONE` with it — but it is exactly the kind
   of failure that looks like a quiet week, so it says so once. Treat it as
   "screen-read your blocked workers until this is fixed", not as a worker signal.
+- `WARN ASK <name> came from the registry with no hook event -- worker hooks inactive
+  (plugin disabled, or launched without AGENT_TOOLKIT_EVENTS); questions are
+  poll-sampled` — the watcher is working, but it is back to sampling. The events
+  directory exists, but this worker's question reached the watcher only through the
+  registry. Either the plugin is disabled in the worker's profile, or the worker was
+  launched with a line that does not set the variable. Nothing is lost that the
+  previous watcher would have caught: questions are still reported, but one that
+  opens and closes between two polls can be missed again. Fix the launch line for the
+  next spawn. It fires only when the directory exists, so a run with no hooked worker
+  at all stays silent.
 
 Each kind is emitted **at most once per run**. The deafness lines never fire at
 all once anything has matched, so silence after the first half-minute is the
@@ -2303,7 +2337,7 @@ one `GONE` per slot and read it as benign rather than chasing it.
    the file behind instead is not the alternative it looks like: the next session in
    this slot would find rows under a foreign `.owner` and refuse to start, so a
    refused row would brick the slot.
-3. **Delete the ledger file and its `.owner` sidecar**, not just the rows — re-deriving the slot in that same
+3. **Delete the ledger file, its `.owner` sidecar and its `.events` directory**, not just the rows — re-deriving the slot in that same
    call, since an empty `$CALLER_SLOT` deletes `…/spawn-agent/.tsv`, reports success,
    and leaves the real ledger exactly where it was:
 
@@ -2313,7 +2347,12 @@ CALLER_SLOT="${HERDR_PANE_ID//:/-}"             # herdr -- use your host's line,
 [ -n "$CALLER_SLOT" ] || { echo "STOP empty slot -- the real ledger would survive this"; exit 1; }
 rm -f "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv" \
       "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.owner"
+rm -rf "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.events"
 ```
+
+   The events directory holds the question text your workers asked. Delete it in the
+   same call. A worker that outlived step 2 recreates the directory on its next
+   question, and step 4 reports that as a leftover.
 
    **Both files, and the sidecar is the one that is easy to forget** — it is not the
    ledger, so "delete the ledger" does not obviously cover it, and it survives a
@@ -2330,7 +2369,7 @@ rm -f "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv" \
    run, all at once, and after that it has nothing left to say ever again. Expect that
    burst if step 1 did not take. It names workers you have already reported, it is as
    long as the run was wide, and it does not repeat.
-4. **Confirm nothing of yours is left** — the two files *and* the watcher, scoped to
+4. **Confirm nothing of yours is left** — the two files, the events directory *and* the watcher, scoped to
    your own slot:
 
 ```bash
@@ -2338,12 +2377,13 @@ CALLER_SLOT="$CMUX_SURFACE_ID"                  # cmux
 CALLER_SLOT="${HERDR_PANE_ID//:/-}"             # herdr -- use your host's line, not both
 [ -n "$CALLER_SLOT" ] || { echo "STOP empty slot -- refusing an unscoped pattern"; exit 1; }
 for f in "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv" \
-         "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.owner"; do
+         "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.owner" \
+         "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.events"; do
   [ -e "$f" ] && echo "LEFTOVER $f"
   :
 done
 pgrep -fl "watch-workers.py.*${CALLER_SLOT}"
-echo "(no LEFTOVER line above = both files gone)"
+echo "(no LEFTOVER line above = all three gone)"
 ```
 
 **Step 3 cannot tell you it worked, which is why this exists.** `rm -f` exits 0 and

@@ -207,7 +207,9 @@ l1="<column 2 of the row you just wrote>"
 SURF=$(python3 "$S" "$l1" ref)
 [ -n "$WS" ] && [ -n "$SURF" ] || { echo "no workspace or no surface; not launching" >&2; exit 1; }
 [ -n "$REPO" ] && [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty REPO, NAME or SID; not launching" >&2; exit 1; }
-cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && claude -n $NAME --session-id $SID\n"
+CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && AGENT_TOOLKIT_EVENTS=\"${LEDGER%.tsv}.events\" claude -n $NAME --session-id $SID\n"
 ```
 
 With a permission class, on the same line:
@@ -219,7 +221,9 @@ l1="<column 2 of the row you just wrote>"
 SURF=$(python3 "$S" "$l1" ref)
 [ -n "$WS" ] && [ -n "$SURF" ] || { echo "no workspace or no surface; not launching" >&2; exit 1; }
 [ -n "$REPO" ] && [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty REPO, NAME or SID; not launching" >&2; exit 1; }
-cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && claude -n $NAME --session-id $SID --permission-mode manual\n"
+CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && AGENT_TOOLKIT_EVENTS=\"${LEDGER%.tsv}.events\" claude -n $NAME --session-id $SID --permission-mode manual\n"
 ```
 
 ### Remote control — opt-in, and only when the caller asks
@@ -237,7 +241,9 @@ l1="<column 2 of the row you just wrote>"
 SURF=$(python3 "$S" "$l1" ref)
 [ -n "$WS" ] && [ -n "$SURF" ] || { echo "no workspace or no surface; not launching" >&2; exit 1; }
 [ -n "$REPO" ] && [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty REPO, NAME or SID; not launching" >&2; exit 1; }
-cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && claude -n $NAME --session-id $SID --remote-control \"$NAME\"\n"
+CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && AGENT_TOOLKIT_EVENTS=\"${LEDGER%.tsv}.events\" claude -n $NAME --session-id $SID --remote-control \"$NAME\"\n"
 ```
 
 ```bash
@@ -247,7 +253,9 @@ l1="<column 2 of the row you just wrote>"
 SURF=$(python3 "$S" "$l1" ref)
 [ -n "$WS" ] && [ -n "$SURF" ] || { echo "no workspace or no surface; not launching" >&2; exit 1; }
 [ -n "$REPO" ] && [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty REPO, NAME or SID; not launching" >&2; exit 1; }
-cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && claude -n $NAME --session-id $SID --permission-mode manual --remote-control \"$NAME\"\n"
+CALLER_SLOT="$CMUX_SURFACE_ID"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+cmux send --workspace "$WS" --surface "$SURF" "cd \"$REPO\" && AGENT_TOOLKIT_EVENTS=\"${LEDGER%.tsv}.events\" claude -n $NAME --session-id $SID --permission-mode manual --remote-control \"$NAME\"\n"
 ```
 
 **Opt-in is forced, not stylistic.** `--remote-control` HARD-EXITS before the

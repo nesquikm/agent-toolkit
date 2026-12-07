@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Smoke check 11i -- questions the worker reports itself, through its hooks.
+
+usage: watch-events.py <watch-workers.py>
+
+Hermetic, like 11g: a fake HOME and CLAUDE_CONFIG_DIR, and the record's pid is
+this process. Each W case drives the watcher at a 0.2 s poll over a registry
+record, a transcript, and the run's event directory (<ledger minus .tsv>.events/)
+that lib/worker-event.py writes inside a worker launched with
+AGENT_TOOLKIT_EVENTS. The H cases run worker-event.py itself on hook payloads.
+Exit 0 only if every case passes.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+W = sys.argv[1]
+HOOK = os.path.join(os.path.dirname(os.path.abspath(W)), "worker-event.py")
+NAME, SID, CWD = "replay-probe", "11111111-2222-3333-4444-555555555555", "/replay/cwd"
+POLL = 0.2
+fails = 0
+
+
+class Rig:
+    def __init__(self, events=True, pre_events=()):
+        self.d = tempfile.mkdtemp(prefix="replay-")
+        for sub in ("sessions", "home", "projects/-replay-cwd"):
+            os.makedirs(os.path.join(self.d, sub))
+        self.rec = os.path.join(self.d, "sessions", "%d.json" % os.getpid())
+        self.tx = os.path.join(self.d, "projects/-replay-cwd", SID + ".jsonl")
+        self.ev_dir = os.path.join(self.d, "led.events")
+        self.ev = os.path.join(self.ev_dir, SID + ".jsonl")
+        if events:
+            os.mkdir(self.ev_dir, 0o700)
+        for e in pre_events:  # on disk before the watcher's first poll
+            self.event(**e)
+        led = os.path.join(self.d, "led.tsv")
+        with open(led, "w") as fh:
+            fh.write("\t".join([NAME, "L1", "L2", "spawned", SID, str(os.getpid()), "cmux"]) + "\n")
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=self.d, HOME=os.path.join(self.d, "home"))
+        self.w = subprocess.Popen([sys.executable, "-u", W, led, str(POLL)],
+                                  stdout=subprocess.PIPE, text=True, env=env)
+
+    def reg(self, status, waiting_for=None, mark=None):
+        rec = {"pid": os.getpid(), "name": NAME, "sessionId": SID, "cwd": CWD, "status": status}
+        if waiting_for is not None:
+            rec["waitingFor"] = waiting_for
+        if mark is not None:
+            rec["statusUpdatedAt"] = mark
+            rec["updatedAt"] = mark
+        open(self.rec + ".tmp", "w").write(json.dumps(rec))
+        os.replace(self.rec + ".tmp", self.rec)
+
+    def tx_line(self, line):
+        with open(self.tx, "a") as fh:
+            fh.write(line.rstrip("\n") + "\n")
+
+    def event(self, ev, id=None, q=None, t=None, raw=None):
+        line = raw if raw is not None else json.dumps(
+            {k: v for k, v in {"t": time.time() if t is None else t, "ev": ev, "id": id,
+                               "q": [{"question": q, "header": "H"}] if q else None}.items()
+             if v is not None})
+        with open(self.ev, "a") as fh:
+            fh.write(line + "\n")
+
+    def finish(self):
+        time.sleep(3 * POLL)
+        self.w.terminate()
+        out = self.w.stdout.read()
+        shutil.rmtree(self.d, ignore_errors=True)
+        return [l for l in out.splitlines() if l.strip() and not l.startswith("EXPIRE ")]
+
+
+def use(qid, q):
+    return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": qid, "name": "AskUserQuestion",
+         "input": {"questions": [{"question": q}]}}]}})
+
+
+def result(qid):
+    return json.dumps({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": qid, "content": "answered"}]}})
+
+
+def prompt(text):
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+
+
+def check(label, got, want):
+    global fails
+    ok = got == want
+    fails += not ok
+    print(("PASS " if ok else "FAIL ") + label)
+    if not ok:
+        print("   want:", want)
+        print("   got: ", got)
+
+
+def hold(n=3):
+    time.sleep(n * POLL)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+ASK, DONE = "ASK  " + NAME, "DONE " + NAME
+WARN = ("WARN ASK %s came from the registry with no hook event -- worker hooks inactive "
+        "(plugin disabled, or launched without AGENT_TOOLKIT_EVENTS); questions are "
+        "poll-sampled" % NAME)
+
+
+def Q(text):
+    return '%s -- "%s"' % (ASK, text)
+
+
+# W1. The miss #40 is about: a question opened and answered with the registry
+#     never read in `waiting`. Only the hook saw it.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.event("pre", "toolu_w1", "unseen?"); hold()
+r.event("post", "toolu_w1"); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("W1 question the registry never showed -> ASK from the event", r.finish(), [Q("unseen?"), DONE])
+
+# W2. The ordinary case: hook, transcript and registry all see one question.
+#     One ASK, not one per source.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.event("pre", "toolu_w2", "once?"); r.tx_line(use("toolu_w2", "once?"))
+r.reg("waiting", "input needed", now_ms()); hold(5)
+r.event("post", "toolu_w2"); r.tx_line(result("toolu_w2")); r.reg("busy", mark=now_ms()); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("W2 event + registry for one call -> one ASK", r.finish(), [Q("once?"), DONE])
+
+# W3. The registry write lags: event ASK first, `waiting` arrives a poll later
+#     carrying no transcript id yet. Still one ASK.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.event("pre", "toolu_w3", "lag?"); hold()
+r.reg("waiting", "input needed", now_ms()); hold()
+r.tx_line(use("toolu_w3", "lag?")); hold()
+check("W3 registry late, transcript later -> one ASK", r.finish(), [Q("lag?")])
+
+# W4. A stale wait (#39): the answer landed, the transcript has not caught up,
+#     and the registry still says `waiting` under the old mark. Nothing to say.
+m = now_ms() - 5000
+r = Rig(pre_events=[dict(ev="pre", id="toolu_w4", q="old?", t=m / 1000.0 + 0.5),
+                    dict(ev="post", id="toolu_w4", t=m / 1000.0 + 2)])
+r.reg("waiting", "input needed", m); hold(8)
+check("W4 post newer than the wait -> no ASK for a stale waiting", r.finish(), [])
+
+# W5. Two questions back to back with the busy leg unseen: two ASKs, each with
+#     its own hint, whichever source arrives first.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.event("pre", "toolu_a", "first?"); r.tx_line(use("toolu_a", "first?"))
+r.reg("waiting", "input needed", now_ms()); hold()
+r.event("post", "toolu_a"); r.tx_line(result("toolu_a"))
+r.event("pre", "toolu_b", "second?"); r.tx_line(use("toolu_b", "second?"))
+r.reg("waiting", "input needed", now_ms()); hold()
+r.event("post", "toolu_b"); r.tx_line(result("toolu_b")); r.reg("busy", mark=now_ms()); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("W5 two questions, busy leg unseen -> two ASK", r.finish(), [Q("first?"), Q("second?"), DONE])
+
+# W6. An interrupted question never gets its post. Seeing the worker idle
+#     retires it, so the next question is reported and the dead one is not.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.event("pre", "toolu_x", "cancelled?"); hold()
+r.reg("idle", mark=now_ms()); hold()
+r.reg("busy", mark=now_ms()); hold()
+r.event("pre", "toolu_y", "next?"); hold()
+check("W6 idle retires an open pre", r.finish(), [Q("cancelled?"), DONE, Q("next?")])
+
+# W7. A SessionStart after an open pre (resume, /clear, /compact) retires it:
+#     a watcher armed afterwards does not report a question nobody can answer.
+t0 = time.time()
+r = Rig(pre_events=[dict(ev="pre", id="toolu_z", q="before restart?", t=t0 - 3),
+                    dict(ev="start", t=t0 - 2)])
+r.reg("busy", mark=now_ms()); hold(5)
+check("W7 SessionStart retires an open pre", r.finish(), [])
+
+# W8. The run opted in (the directory exists) but this worker's hooks never
+#     wrote: the registry still reports both questions, and one WARN says why
+#     they are poll-sampled.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.tx_line(use("toolu_h1", "h1?")); r.reg("waiting", "input needed", now_ms()); hold()
+r.tx_line(result("toolu_h1")); r.reg("busy", mark=now_ms()); hold()
+r.tx_line(use("toolu_h2", "h2?")); r.reg("waiting", "input needed", now_ms()); hold()
+r.tx_line(result("toolu_h2")); r.reg("busy", mark=now_ms()); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("W8 hookless worker -> ASKs from the registry, WARN once", r.finish(), [Q("h1?"), WARN, Q("h2?"), DONE])
+
+# W9. No event directory at all: exactly the pre-B11 behaviour, and no WARN.
+r = Rig(events=False)
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.tx_line(use("toolu_n1", "n1?")); r.reg("waiting", "input needed", now_ms()); hold()
+r.tx_line(result("toolu_n1")); r.reg("busy", mark=now_ms()); hold()
+r.tx_line(use("toolu_n2", "n2?")); r.reg("waiting", "input needed", now_ms()); hold()
+r.tx_line(result("toolu_n2")); r.reg("busy", mark=now_ms()); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("W9 no event dir -> unchanged, no WARN", r.finish(), [Q("n1?"), Q("n2?"), DONE])
+
+# W10. A torn line (a hook killed mid-write) costs that line only.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.event(None, raw='{"t": 1, "ev": "pre", "id": "toolu_tor'); r.event("pre", "toolu_ok", "intact?"); hold()
+check("W10 torn event line skipped, the next one read", r.finish(), [Q("intact?")])
+
+
+# --- the hook itself -------------------------------------------------------
+def hook(payload, env_dir):
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_TOOLKIT_EVENTS"}
+    if env_dir is not None:
+        env["AGENT_TOOLKIT_EVENTS"] = env_dir
+    p = subprocess.run([sys.executable, HOOK], input=json.dumps(payload), text=True,
+                       capture_output=True, env=env)
+    return p.returncode, p.stdout + p.stderr
+
+
+ASKP = {"session_id": SID, "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+        "tool_use_id": "toolu_h", "tool_input": {"questions": [
+            {"question": "Which?", "header": "Pick", "options": [{"label": "SECRET-OPTION"}]}]}}
+
+d = tempfile.mkdtemp(prefix="hook-")
+root = os.path.join(d, "led.events")
+rc, out = hook(ASKP, None)
+check("H1 env unset -> rc 0, silent, nothing written",
+      (rc, out, os.path.exists(root)), (0, "", False))
+
+rc, out = hook(ASKP, root)
+f = os.path.join(root, SID + ".jsonl")
+body = open(f).read() if os.path.exists(f) else ""
+rec = json.loads(body.splitlines()[0]) if body else {}
+check("H2 pre -> one line with id and question, never the options",
+      (rc, out, rec.get("ev"), rec.get("id"), rec.get("q"), "SECRET-OPTION" in body,
+       oct(os.stat(root).st_mode & 0o777) if os.path.exists(root) else None),
+      (0, "", "pre", "toolu_h", [{"question": "Which?", "header": "Pick"}], False, "0o700"))
+
+post = dict(ASKP, hook_event_name="PostToolUse", tool_response={"answers": {"Which?": "SECRET-ANSWER"}})
+hook(post, root)
+body = open(f).read()
+check("H3 post -> appended, the answer never recorded",
+      (len(body.splitlines()), json.loads(body.splitlines()[1]).get("ev"), "SECRET-ANSWER" in body),
+      (2, "post", False))
+
+hook(dict(ASKP, tool_name="Bash"), root)
+hook(dict(ASKP, session_id="../../etc/passwd"), root)
+rc, out = hook({"garbage": True}, root)
+rc2, out2 = subprocess.run([sys.executable, HOOK], input="not json", text=True, capture_output=True,
+                           env=dict(os.environ, AGENT_TOOLKIT_EVENTS=root)).returncode, ""
+check("H4 other tool, bad session id, junk payload -> nothing written, rc 0",
+      (len(open(f).read().splitlines()), sorted(os.listdir(root)), rc, out, rc2),
+      (2, [SID + ".jsonl"], 0, "", 0))
+
+hook({"session_id": SID, "hook_event_name": "SessionStart", "source": "compact"}, root)
+last = json.loads(open(f).read().splitlines()[-1])
+check("H5 SessionStart -> a start line with its source", (last.get("ev"), last.get("source")), ("start", "compact"))
+shutil.rmtree(d, ignore_errors=True)
+
+print("FAILURES:", fails)
+sys.exit(1 if fails else 0)

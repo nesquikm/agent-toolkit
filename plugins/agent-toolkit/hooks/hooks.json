@@ -1,5 +1,5 @@
 {
-  "description": "Guards cross-session messaging: a PreToolUse hook on SendMessage that asks before a send lands in a live Claude Code session this run cannot prove it spawned. It never allows — it only ever stays silent or asks — and it returns immediately on a machine whose spawn ledger holds no .owner sidecar, so installing the plugin without ever spawning adds no prompts.",
+  "description": "Guards cross-session messaging: a PreToolUse hook on SendMessage that asks before a send lands in a live Claude Code session this run cannot prove it spawned. It never allows — it only ever stays silent or asks — and it returns immediately on a machine whose spawn ledger holds no .owner sidecar, so installing the plugin without ever spawning adds no prompts. It also records a spawned worker's question events (SessionStart, and Pre/PostToolUse on AskUserQuestion) for its run's watcher; that hook exits at once unless the spawn launch line set AGENT_TOOLKIT_EVENTS, so a session started by hand writes nothing.",
   "hooks": {
     "PreToolUse": [
       {
@@ -9,6 +9,39 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/spawn-agent-guard.py\"",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/worker-event.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/worker-event.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/worker-event.py\"",
+            "timeout": 5
           }
         ]
       }

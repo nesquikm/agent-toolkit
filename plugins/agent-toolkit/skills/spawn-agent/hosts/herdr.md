@@ -170,7 +170,9 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID"
+CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}"
 ```
 
 With a permission class, after the same separator:
@@ -180,7 +182,9 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --permission-mode manual
+CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}" --permission-mode manual
 ```
 
 ### Remote control — opt-in, and only when the caller asks
@@ -196,7 +200,9 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --remote-control "$NAME"
+CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}" --remote-control "$NAME"
 ```
 
 ```bash
@@ -204,7 +210,9 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --permission-mode manual --remote-control "$NAME"
+CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}" --permission-mode manual --remote-control "$NAME"
 ```
 
 **Opt-in is forced, not stylistic.** `--remote-control` HARD-EXITS before the
