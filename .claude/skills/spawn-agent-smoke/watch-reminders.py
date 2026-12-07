@@ -70,7 +70,9 @@ class Rig:
         self.w.terminate()
         out = self.w.stdout.read()
         shutil.rmtree(self.d, ignore_errors=True)
-        return [l for l in out.splitlines() if l.strip()]
+        # The EXPIRE a terminated watcher prints (11j checks it) is about the
+        # watcher, not the worker this case is about.
+        return [l for l in out.splitlines() if l.strip() and not l.startswith("EXPIRE ")]
 
 
 def ask_use(qid, *questions):
@@ -545,6 +547,17 @@ h9 = [
     # Four or more digits after a bare `pass:` is a PIN; a small count is prose.
     ("pass: 1234", "1234", "pass: [redacted]"),
     ("All pass: 42 tests", None, "All pass: 42 tests"),
+    # Short letter+digit values are password-shaped too (review nit on #41).
+    ("pass: Pa55", "Pa55", "pass: [redacted]"),
+    ("wifi pass: abc1?", "abc1", None),
+    # The accepted price of the rule above (review of #42): short IDs and units
+    # right after a bare `pass:` redact too. Known and pinned, not a surprise.
+    ("Gates pass: KC11", "KC11", "Gates pass: [redacted]"),
+    ("All pass: 120s total", "120s", None),
+    ("Tests pass: v1.2 ok", "v1.2", None),
+    ("Checks pass: 3m12s", "3m12s", None),
+    # ...and the line itself: three characters is below the floor.
+    ("Gate pass: C07", None, "Gate pass: C07"),
 ]
 bad = []
 for text, leak, keep in h9:

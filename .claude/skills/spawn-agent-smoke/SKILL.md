@@ -2439,7 +2439,7 @@ a live worker cannot be talked into fire as well.
 **11a to 11c run before teardown and use their own worker.** Before, because every line
 they produce comes from the run's watcher and teardown stops it. Their own worker,
 because 11c deliberately kills one, and killing the worker checks 7–10 rest on would
-destroy their evidence. **11d to 11h need none of it** — all five are synthetic harnesses
+destroy their evidence. **11d to 11h and 11j need none of it** — all six are synthetic harnesses
 against `watch-workers.py`, hermetic through a fake `HOME`, and may be run at any point,
 including after teardown.
 
@@ -2745,7 +2745,7 @@ step("busy")
 step("idle")                                   # -> DONE, after an unknown block
 step("waiting", "brand new thing")             # UNKNOWN -> ATTN + the literal
 step("idle")                                   # -> CLEAR
-w.terminate()
+w.kill()  # SIGKILL, so no EXPIRE line: this check is about the worker; 11j covers EXPIRE
 print(w.stdout.read(), end="")
 PY
 rm -rf "$D"
@@ -2910,7 +2910,7 @@ step("idle")                                          # 13 -> DONE  "say the wor
 step("waiting", "permission prompt")                  #    -> ATTN
 step("idle")                                          # 14 -> CLEAR no turn ran, so no new prose
 
-w.terminate()
+w.kill()  # SIGKILL, so no EXPIRE line: this check is about the worker; 11j covers EXPIRE
 print(w.stdout.read(), end="")
 PY
 rm -rf "$D"
@@ -3066,7 +3066,7 @@ step("idle")                                          # 1 -> DONE  across the pr
 step("busy", "bbbbbbbb-1111-2222-3333-444444444444")  # /clear rotated the session id
 step("idle", "bbbbbbbb-1111-2222-3333-444444444444")  # 2 -> DONE  still tracked, by pid
 
-w.terminate()
+w.kill()  # SIGKILL, so no EXPIRE line: this check is about the worker; 11j covers EXPIRE
 print(w.stdout.read(), end="")
 PY
 rm -rf "$D"
@@ -3263,6 +3263,46 @@ after them, so the runs go ahead and simply never remind; the import cases recor
 FAIL for the missing functions and carry on to the CLI cases. Against the first version
 of this fix (9e9bd27) it fails exactly R5b and H7a–c. Against v0.12.4 it fails exactly
 R14 and H9, and passes the R14b and R14c controls. That contrast is the check.
+
+### 11j. Stream flags, and the watcher's own end — *synthetic*
+
+The harness sits beside 11g's and 11h's and is hermetic the same way. It runs three fake
+workers whose records point at `sleep` children of the harness, so each has its own
+live pid:
+
+```bash
+W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-flags.py" "$W"
+```
+
+PASS on **exit 0** and `FAILURES: 0`. It takes about thirty seconds.
+
+What it guards is the hand-built Monitor pipeline from the nolib proof run (retro ORC-3,
+and #40). The orchestrator filtered the watcher with `grep -v '^DONE' | grep -v '<name>' |
+grep -v '^STILL ASK'`. It kept a hand-typed sweep list that still named closed lanes. And
+the watch ended at its Monitor timeout with nothing in its output file but `[killed]`, so
+a question raised after that went unseen until a manual sweep. Three groups:
+
+- **X, the stream.** `--exclude` drops a row entirely, as a single name, a comma list or
+  repeated (X1, X2). With three workers asking and one excluded, exactly the other two
+  `ASK`. `--sweep 1` lists every second the workers blocked *right now*, here one asking
+  and one on a permission prompt, and never the busy or excluded one (X3).
+  `--only-blocking` keeps the `ASK` and drops `DONE` and `GONE` (X4), and X4b is the same
+  run without the flag, so X4 is not vacuous.
+- **E, the end.** `--for` stops the watcher by itself, rc 0, with a last line `EXPIRE
+  watcher stopped after <age> (--for), <n> worker(s) seen; re-arm` (E1). A SIGTERM, which
+  is how a Monitor ends a watch, prints `EXPIRE watcher killed after …` before the watcher
+  dies (E2). `--only-blocking` never hides it, because re-arming is the action (E3).
+- **C, the CLI.** A switch given a value, an empty `--exclude`, an `--exclude` that would swallow the next flag, a negative `--sweep`, a
+  `nan` or out-of-range `--for`: each is a usage line with exit 1, never a traceback.
+
+**The other harnesses ignore EXPIRE on purpose.** They terminate their watcher with
+SIGTERM, which now prints that line, and they test worker lines, so 11g's and 11h's
+teardown drops it. The 11d–11f blocks end their watcher with SIGKILL instead, so their
+documented output stays line for line what it was. **Against v0.12.4's watcher every X and E
+case fails except the X4b control** (8 of 16), because that watcher rejects each new
+flag as a usage error. The C cases pass there for the same reason, so they guard the
+parser, not the feature. That contrast is the check.
 
 ## 12. Teardown, and proof that nothing leaked
 

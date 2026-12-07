@@ -1192,6 +1192,36 @@ Arm **one** of these right after the first spawn — always, including for a run
 exactly one worker. It covers every worker in the run, including ones spawned
 later, because it re-reads the ledger on every poll.
 
+**The orchestrator recipe: a long run with many workers.** Use the watcher's own flags,
+never a `grep -v` pipeline. Filters written by hand drift: they keep naming lanes that
+have closed, and a filter on `STILL ASK` also switches off the safety net that exists to
+catch a lost `ASK`.
+
+```bash
+python3 -u "${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/watch-workers.py" \
+    "${TMPDIR:-/tmp}/spawn-agent/<CALLER_SLOT>.tsv" \
+    --only-blocking --sweep 600 --for 1740
+```
+
+To leave out a worker you have parked on purpose, add `--exclude <name>` to that line
+(repeatable, or a comma list).
+
+- `--only-blocking` drops `DONE`, `CLEAR` and `GONE`. Collect results from replies and
+  the ledger instead.
+- `--sweep 600` lists every worker that is blocked *right now*, every 10 minutes, as
+  `SWEEP <name> <ask|attn> <age>`. It reads the ledger and the registry, so it needs no
+  list of names and keeps working when a transition was missed.
+- `--for 1740` ends the watch at 29 minutes, under the 30-minute `timeout_ms`, with an
+  `EXPIRE … re-arm` line. If the Monitor kills it first, it still tries to print `EXPIRE
+  watcher killed …`, but a kill that takes down a whole pipeline can lose that line. So
+  keep `--for` under the timeout. **Re-arm on every `EXPIRE`**, and run the ledger
+  recovery below.
+- `--exclude` is for a worker that is deliberately parked on a question for the owner.
+  Remove it once the worker is unparked. Never filter `STILL`: a reminder is the second
+  chance at a question whose first line was lost.
+- Answer what arrives with "Answer a blocked worker" below. Run nothing from a source
+  checkout: `${CLAUDE_PLUGIN_ROOT}` is the copy every session loads.
+
 **Arm it with `timeout_ms: 1800000`, and expect expiry on any run longer than half an
 hour.** That is the ceiling in practice, and the two ways past it fail differently: up to
 the schema's `maximum` of 3600000 a larger number is silently **capped** back to
@@ -1388,6 +1418,15 @@ call id identifies a question. Tune with `--remind SECONDS` and `--remind-max SE
 after the ledger path, or `--remind 0` for no reminders; the defaults need no flag. The
 cap is never below the first interval: `--remind-max 60` alone is clamped up to the
 default `--remind` of 120.
+
+**Two lines that are about the watch, not a transition.** `SWEEP <name> <ask|attn> <age>`
+(only with `--sweep S`) repeats, every S seconds, every wait the registry shows open, with
+the same suffix an `ASK` or `ATTN` carries. It answers "who is blocked now?" without
+relying on this process having seen the change. `EXPIRE <text>` is the watcher's own end:
+`--for S` makes it stop after S seconds, and a SIGTERM (a Monitor timing out) prints one
+before it dies. Before this line existed, a watcher that had expired left nothing behind
+but `[killed]` (#40), and a question raised after it went unseen. See the recipe above for
+the flags, and `--exclude` / `--only-blocking` for shaping the stream without a `grep`.
 
 **Which of the first two you get is an explicit table, not a guess.** The
 registry's `waitingFor` is the entire discriminator, and the watcher routes it by
