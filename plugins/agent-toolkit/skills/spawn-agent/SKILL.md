@@ -2470,8 +2470,11 @@ python3 "$A" close  <name> [--busy-ok]
 
 - **spawn** runs the setup block's checks (format, sidecar, another run's claim) and
   the collision check, writes the row before the launch, and types the host file's
-  launch line, including the events directory. `--dry-run` runs every check and
-  prints the launch without placing or writing anything.
+  launch line, including the events directory. Every value in the line is
+  shell-quoted. A path that holds shell syntax is refused, whether as given or
+  after symlinks are resolved. `--dry-run` runs every check and prints the launch
+  without placing or writing anything. Every append to the ledger, and every
+  rewrite of it, is serialised under a lock, so parallel calls lose no row.
 - **Two guards, both opt-in.** `--root DIR` refuses a repo whose real path is
   outside DIR. `--config-dir DIR` launches the worker under that profile, and is
   refused unless the profile is one the registry lookups sweep (`~/.claude`,
@@ -2480,10 +2483,18 @@ python3 "$A" close  <name> [--busy-ok]
   passes no environment.
 - **ready** stops at once on an `owned.py` refusal (exit 2 or higher) rather than
   waiting it out, and exits 3 when the worker never registers.
-- **key** and **answer** run the occupant check first, every time, and refuse the
-  caller's own slot.
+- **key** and **answer** require `owned.py` to answer 0 first, so the `.owner`
+  sidecar must name this session and a reused slot cannot reach the previous run's
+  worker. Then they run the occupant check, and refuse the caller's own slot.
+  `key` passes cmux's `--force` only when the worker is `waiting`, so it never
+  types over a draft or answers a dialog blind. `answer` requires `waiting`. It
+  checks the question and that the cursor line itself matches `--row`, then
+  presses the key.
 - **close** refuses a worker that is not `idle` unless `--busy-ok` is passed. A
-  worker with a background shell reads `shell`, not `idle`. Just before the close,
+  worker with a background shell reads `shell`, not `idle`. A worker that is alive
+  but not registered, found by its minted id, is refused the same way. On herdr it
+  closes the whole tab only when the worker's pane is alone in it; otherwise it
+  closes just the pane. Just before the close,
   it walks the worker's live process tree and records each pid with its start time.
   Afterwards it signals only those still alive with the same start time, so a pid
   the system has since reused is never hit. Processes that escaped the tree, that

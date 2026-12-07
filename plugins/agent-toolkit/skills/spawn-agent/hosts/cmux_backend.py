@@ -8,6 +8,7 @@ read side by side. Not a CLI of its own.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -98,13 +99,18 @@ def launch(l1, repo, name, sid, extra, env):
 
 
 def launch_line(repo, name, sid, extra, env):
-    pre = "".join('%s="%s" ' % (k, v) for k, v in env)
-    tail = "".join(" " + a for a in extra)
-    return 'cd "%s" && %sclaude -n %s --session-id %s%s\n' % (repo, pre, name, sid, tail)
+    """cmux.md's launch line, with every value shlex-quoted rather than spliced
+    between double quotes: it is typed into a shell, and a value is never allowed to
+    become syntax there. atk.py also refuses unsafe paths, so this is the second
+    layer, not the only one. Token for token the same as the host file's line."""
+    q = shlex.quote
+    pre = "".join("%s=%s " % (k, q(v)) for k, v in env)
+    tail = "".join(" " + q(a) for a in extra)
+    return "cd %s && %sclaude -n %s --session-id %s%s\n" % (q(repo), pre, q(name), q(sid), tail)
 
 
 def remote_control_args(name):
-    return ["--remote-control", '"%s"' % name]
+    return ["--remote-control", name]
 
 
 def alive(l1):
@@ -115,13 +121,19 @@ def tty(l1):
     return resolve(l1, "tty")
 
 
-def send_key(l1, key):
+def send_key_args(ref, key, force):
+    """cmux refuses a key to a surface with an open dialog, and --force overrides
+    that -- and also types over a draft in the input box. So --force only when the
+    caller has proven a dialog is what it is answering (cmux.md, Keystrokes)."""
+    return ["cmux", "send-key"] + (["--force"] if force else []) + ["--workspace", workspace(),
+                                                                     "--surface", ref, key]
+
+
+def send_key(l1, key, force=False):
     ref = resolve(l1, "ref")
     if not ref:
         raise HostError("surface gone")
-    # --force: cmux refuses keys to a surface with an open dialog, which is exactly
-    # the surface an answer goes to. The occupant check has already run.
-    p = _run(["cmux", "send-key", "--force", "--workspace", workspace(), "--surface", ref, key])
+    p = _run(send_key_args(ref, key, force))
     if p.returncode != 0:
         raise HostError("send-key failed: " + (p.stderr or p.stdout).strip())
 

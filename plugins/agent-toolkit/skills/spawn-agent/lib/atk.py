@@ -24,6 +24,8 @@ start time -- and nothing else. Processes that escaped the tree (reparented to p
 1) are listed as `ORPHAN?` lines for a human and never signalled.
 """
 import argparse
+import contextlib
+import fcntl
 import glob
 import os
 import re
@@ -47,9 +49,12 @@ ME = os.path.join(LIB, "me.py")
 # cmux's launch line, so it must be shell-inert, and one rule keeps a ledger valid
 # on either host.
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-# A path goes inside double quotes in cmux's typed line; refuse what would end or
-# expand them rather than trying to escape for a shell we do not run.
-UNSAFE_PATH = re.compile(r'["$`\\\n\r]')
+# Paths are shlex-quoted wherever they are typed into a shell line, and on top of
+# that refused outright if they hold anything a shell treats specially -- checked
+# on the path as given AND on its realpath, since a symlink can resolve to a name
+# the given path does not contain (#45 review, 1). `!` history-expands inside
+# double quotes in an interactive shell, which is what cmux types into.
+UNSAFE_PATH = re.compile(r'["$`\\\n\r!\']')
 
 
 class Refuse(Exception):
@@ -93,6 +98,36 @@ def read_rows(ledger):
         return []
 
 
+@contextlib.contextmanager
+def ledger_lock(ledger):
+    """Serialise every append and every read-modify-write of a ledger. The lock is
+    an flock on the ledger's directory, so it needs no file of its own for teardown
+    to forget; it is held for milliseconds. Without it, a `spawn` appending in
+    parallel with a `ready` rewriting could lose the new row -- a live worker no
+    lookup can find (#45 review, 5)."""
+    d = os.path.dirname(ledger)
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def append_row(ledger, row):
+    with ledger_lock(ledger):
+        with open(ledger, "a") as fh:
+            fh.write("\t".join(row) + "\n")
+
+
+def update_rows(ledger, fn):
+    """Rewrite the ledger as fn(rows), under the lock, atomically."""
+    with ledger_lock(ledger):
+        write_rows(ledger, fn(read_rows(ledger)))
+
+
 def write_rows(ledger, rows):
     tmp = ledger + ".tmp.%d" % os.getpid()
     with open(tmp, "w") as fh:
@@ -134,6 +169,8 @@ def check_spawn_args(a, b):
     if not os.path.exists(os.path.join(repo, ".git")):
         raise Refuse("REPO is not a git checkout: %r" % repo)
     repo = real(repo)
+    if UNSAFE_PATH.search(repo):
+        raise Refuse("REPO resolves to an unsafe path %r" % repo)
     if a.root:
         root = real(a.root)
         if not (repo == root or repo.startswith(root.rstrip("/") + "/")):
@@ -143,6 +180,8 @@ def check_spawn_args(a, b):
         if UNSAFE_PATH.search(a.config_dir):
             raise Refuse("bad --config-dir %r" % a.config_dir)
         cfg = real(a.config_dir)
+        if UNSAFE_PATH.search(cfg):
+            raise Refuse("--config-dir resolves to an unsafe path %r" % cfg)
         if not os.path.isdir(cfg):
             raise Refuse("--config-dir %s does not exist" % cfg)
         if cfg not in swept_profiles():
@@ -209,7 +248,10 @@ def cmd_spawn(a):
     b = host()
     repo, cfg = check_spawn_args(a, b)
     ledger = ledger_path(b)
-    rows = claim_ledger(ledger, write=not a.dry_run)
+    if UNSAFE_PATH.search(events_path(ledger)):
+        raise Refuse("the ledger path is unsafe to type: %r" % ledger)
+    with ledger_lock(ledger):
+        rows = claim_ledger(ledger, write=not a.dry_run)
     if run([sys.executable, PEER, a.name, "name"]).returncode == 0:
         raise Refuse("a live session is already named %s" % a.name)
     if b.name_taken(a.name):
@@ -235,14 +277,28 @@ def cmd_spawn(a):
     l1, l2 = b.place(rows, repo, a.name)
     # The row is on disk before anything is launched, so a crash between here and
     # readiness still leaves a slot this run can find and close.
-    with open(ledger, "a") as fh:
-        fh.write("\t".join([a.name, l1, l2, "spawned", sid, "-", b.NAME]) + "\n")
+    append_row(ledger, [a.name, l1, l2, "spawned", sid, "-", b.NAME])
     b.launch(l1, repo, a.name, sid, extra, env)
     print("%s %s %s" % (a.name, l1, sid))
     return 0
 
 
 # --- ready --------------------------------------------------------------------
+def pin_pid(ledger, name, pid):
+    """Column 6 holds a pid or `-`, never an empty string: a worker that exited
+    between the address lookup and the pid lookup is a refusal (#45 review, 7)."""
+    if not pid.isdigit():
+        raise Refuse("no pid for %s (it exited during readiness?); row left unpinned" % name)
+
+    def pin(rows):
+        for r in rows:
+            if r[0] == name and len(r) >= 6:
+                r[5] = pid
+        return rows
+
+    update_rows(ledger, pin)
+
+
 def cmd_ready(a):
     b = host()
     ledger = ledger_path(b)
@@ -258,24 +314,46 @@ def cmd_ready(a):
             print("%s NOT REGISTERED after %ds" % (a.name, a.timeout))
             return 3
         time.sleep(1)
-    _, pid, _ = owned(ledger, a.name, "pid")
+    rc, pid, err = owned(ledger, a.name, "pid")
+    pin_pid(ledger, a.name, pid if rc == 0 else "")
     _, cwd, _ = owned(ledger, a.name, "cwd")
-    rows = read_rows(ledger)
-    for r in rows:
-        if r[0] == a.name and len(r) >= 6:
-            r[5] = pid
-    write_rows(ledger, rows)
     print("%s pid=%s %s cwd=%s" % (a.name, pid, addr, cwd))
     return 0
 
 
 # --- key / answer ---------------------------------------------------------------
+def ours(ledger, name):
+    """owned.py exit 0, or a refusal. owned.py is what reads the .owner sidecar
+    against this session, so a caller in a reused slot cannot reach the previous
+    run's worker through its ledger (#45 review, 3). Returns the status."""
+    rc, status, err = owned(ledger, name, "status")
+    if rc != 0:
+        raise Refuse("owned.py exit %d for %s -- not provably this run's live worker: %s" % (rc, name, err))
+    return status
+
+
+def key_force(status):
+    """cmux refuses keys to a surface with an open dialog; --force overrides that,
+    and also types over a draft. So force only when the registry says the worker
+    is waiting -- the one state the refusal is about (cmux.md, Keystrokes)."""
+    return status == "waiting"
+
+
+def highlighted(screen, row):
+    """Is the dialog's highlighted line the row asked for? Only lines that carry
+    the cursor are tested, and the pattern is grouped, so an alternation cannot
+    match some other line (#45 review, 4)."""
+    pat = re.compile(r"❯ (?:%s)" % row)
+    return [l for l in screen.splitlines() if "❯" in l and pat.search(l)]
+
+
 def cmd_key(a):
     b = host()
     ledger = ledger_path(b)
     l1 = row_for(ledger, a.name)[1]
+    status = ours(ledger, a.name)
     occupant_ok(b, ledger, a.name, l1)
-    b.send_key(l1, a.key)
+    b.send_key(l1, a.key, force=key_force(status))
     time.sleep(a.wait)
     print("\n".join(b.screen(l1).splitlines()[-a.lines:]))
     return 0
@@ -285,14 +363,18 @@ def cmd_answer(a):
     b = host()
     ledger = ledger_path(b)
     l1 = row_for(ledger, a.name)[1]
+    status = ours(ledger, a.name)
+    if status != "waiting":
+        raise Refuse("%s is '%s', not waiting -- no dialog to answer" % (a.name, status))
     occupant_ok(b, ledger, a.name, l1)
     scr = b.screen(l1)
     if not re.search(a.question, scr):
         raise Refuse("question not on screen: %r" % a.question)
-    if not re.search(r"❯ " + a.row, scr):
+    if not highlighted(scr, a.row):
         hl = [l for l in scr.splitlines() if "❯" in l]
         raise Refuse("row not highlighted: %r; highlighted: %s" % (a.row, hl))
-    b.send_key(l1, a.key)
+    # Forced: the screen was just read and the dialog and its row verified.
+    b.send_key(l1, a.key, force=True)
     print("answered %s with %s" % (a.name, a.key))
     return 0
 
@@ -300,7 +382,10 @@ def cmd_answer(a):
 # --- close (B15) ----------------------------------------------------------------
 def ps_table():
     """{pid: (ppid, uid, start, command)} for every process. `lstart` is the start
-    time to the second; with the pid it is what proves a pid was not reused."""
+    time to the second; with the pid and the uid it is what proves a pid was not
+    reused. One-second resolution is enough: a false match needs the pid space to
+    wrap and hand the same pid to a process of the same uid within the same second
+    the original started, between a snapshot and a kill a few seconds apart."""
     p = run(["ps", "-A", "-ww", "-o", "pid=,ppid=,uid=,lstart=,command="])
     out = {}
     for line in p.stdout.splitlines():
@@ -393,6 +478,22 @@ def orphans(since, exclude=(), table=None, cap=20):
     return out
 
 
+def carrier(row, table):
+    """The pid of a live process whose argv carries this row's minted session id:
+    the pinned pid when it still does, else any such process. None if none."""
+    sid = row[4] if len(row) > 4 else ""
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid):
+        return None
+    tok = re.compile(r"--session-id[= ]%s(\s|$)" % re.escape(sid))
+    pinned = int(row[5]) if len(row) > 5 and row[5].isdigit() else None
+    if pinned in table and tok.search(table[pinned][3]):
+        return pinned
+    for p, (_, uid, _, cmd) in table.items():
+        if uid == os.getuid() and tok.search(cmd):
+            return p
+    return None
+
+
 def cmd_close(a):
     b = host()
     ledger = ledger_path(b)
@@ -403,17 +504,28 @@ def cmd_close(a):
     rc, status, err = owned(ledger, a.name, "status")
     if rc >= 2:
         raise Refuse("owned.py exit %d for %s: %s" % (rc, a.name, err))
-    if rc == 0 and status != "idle" and not a.busy_ok:
-        raise Refuse("%s is '%s', not idle (pass --busy-ok to close it anyway)" % (a.name, status))
+    table = ps_table()
+    pid = None
+    if rc == 0:
+        _, p, _ = owned(ledger, a.name, "pid")
+        pid = int(p) if p.isdigit() else None
+        if status != "idle" and not a.busy_ok:
+            raise Refuse("%s is '%s', not idle (pass --busy-ok to close it anyway)" % (a.name, status))
+    else:
+        # No registered session -- but a worker still booting, or one with no inbox,
+        # is alive all the same. Look for the process that carries this row's minted
+        # id (the pinned pid first); finding one means it is NOT gone, and its status
+        # cannot be read, so it is not provably idle (#45 review, 8).
+        pid = carrier(row, table)
+        if pid and not a.busy_ok:
+            raise Refuse("%s is alive (pid %d) but not registered, so not provably idle "
+                         "(pass --busy-ok to close it anyway)" % (a.name, pid))
     snap, since = {}, None
+    if pid and pid in table:
+        snap = snapshot_tree(pid, table)
+        since = start_epoch(table[pid][2])
     if b.alive(l1):
         occupant_ok(b, ledger, a.name, l1)
-        if rc == 0:
-            _, pid, _ = owned(ledger, a.name, "pid")
-            table = ps_table()
-            if pid.isdigit() and int(pid) in table:
-                snap = snapshot_tree(int(pid), table)
-                since = start_epoch(table[int(pid)][2])
         b.close(l1, lambda: owned(ledger, a.name)[0] == 0)
         for _ in range(10):
             if not b.alive(l1):
@@ -422,7 +534,7 @@ def cmd_close(a):
         if b.alive(l1):
             raise Refuse("%s's slot is still open" % a.name)
     killed, reused = reap(snap) if snap else ([], [])
-    write_rows(ledger, [r for r in read_rows(ledger) if r[0] != a.name])
+    update_rows(ledger, lambda rows: [r for r in rows if r[0] != a.name])
     left = " ".join(r[0] for r in read_rows(ledger))
     print("closed %s; signalled %d proven descendant(s)%s; left: %s"
           % (a.name, len(killed), (", skipped %d reused pid(s)" % len(reused)) if reused else "", left))

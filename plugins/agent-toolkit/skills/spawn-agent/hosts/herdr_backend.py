@@ -104,7 +104,7 @@ def tty(l1):
     return "" if t in ("", "??") else t
 
 
-def send_key(l1, key):
+def send_key(l1, key, force=False):  # herdr has no refusal to override
     p = _run(["herdr", "pane", "send-keys", l1, key])
     if p.returncode != 0:
         raise HostError("send-keys failed: " + (p.stderr or p.stdout).strip())
@@ -118,18 +118,39 @@ def screen(l1):
     return p.stdout
 
 
+def panes_in_tab(tab):
+    """Pane ids in a tab, from `pane list`; None when the answer cannot be read.
+    Tolerates the list being under result.panes or result itself, each entry a
+    PaneInfo (or wrapping one under "pane")."""
+    p = _run(["herdr", "pane", "list", "--workspace", workspace()])
+    if p.returncode != 0:
+        return None
+    res = _json(p).get("result")
+    items = res.get("panes") if isinstance(res, dict) else res
+    if not isinstance(items, list):
+        return None
+    out = []
+    for it in items:
+        info = it.get("pane", it) if isinstance(it, dict) else {}
+        if not isinstance(info, dict) or "pane_id" not in info or "tab_id" not in info:
+            return None
+        if info["tab_id"] == tab:
+            out.append(info["pane_id"])
+    return out
+
+
 def close(l1, still_ours):
-    """Close the worker's tab -- the tidy default when the tab is the worker's own
-    -- or just its pane when it shares the caller's tab."""
+    """Close the worker's tab only when its pane is the only one in it -- the tidy
+    default herdr.md gives for the worker's own tab. Anything else in that tab may
+    be the user's, so then (or when the tab's panes cannot be counted) close only
+    the worker's pane (#45 review, 6)."""
     p = _run(["herdr", "pane", "get", l1])
     if p.returncode != 0:
         return "already gone"
     if is_mine(l1):
         raise HostError("that is MY pane; not closing it")
     tab = (((_json(p).get("result") or {}).get("pane")) or {}).get("tab_id", "")
-    mine = (((_json(_run(["herdr", "pane", "get", caller_pane()])).get("result") or {}).get("pane"))
-            or {}).get("tab_id", "")
-    if tab and tab != mine:
+    if tab and panes_in_tab(tab) == [l1]:
         q = _run(["herdr", "tab", "close", tab])
     else:
         q = _run(["herdr", "pane", "close", l1])

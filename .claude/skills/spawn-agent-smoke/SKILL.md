@@ -3411,7 +3411,7 @@ parser, not the feature. That contrast is the check.
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and twenty-nine `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and forty-three `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3437,8 +3437,38 @@ caller. Nothing is placed and no worker starts.
   survives, and so do pid 1 and the harness itself. The grandchild is listed as
   `ORPHAN?` and is still alive afterwards.
 
-Mutation: with the start-time comparison removed from `reap`, B2 and B3 fail. The
-decoy is killed and reported as part of the tree.
+  B6 checks that none of it is left running.
+- **R1–R8, one case per must-fix from #45's review:**
+  - R1, R1b: a symlink that resolves to shell syntax, and a `!`, are refused.
+  - R2: `key` forces only on `waiting`.
+  - R3–R3c: `key` and `answer` refuse a foreign or missing `.owner` before any
+    host call.
+  - R4: the `--row` alternation is grouped and tested on the cursor line only.
+  - R5: 8 appenders and 8 rewriters run in parallel and lose no row.
+  - R6–R6c: herdr closes the tab only when the worker's pane is alone in it.
+    These cases run against a fake `herdr` on `PATH`.
+  - R7: `ready` refuses an empty pid.
+  - R8: `close` refuses an alive but unregistered worker, found by its minted id.
+
+**Mutations.** Each fix was reverted on its own, and each reversion fails its case:
+
+| reverted | fails |
+| --- | --- |
+| start-time comparison in `reap` | B2, B3 |
+| realpath check | R1 |
+| key forces always | R2 |
+| no ownership check in `key` | R3, R3c |
+| ungrouped `--row` | R4 |
+| no ledger lock | R5 |
+| tab close always | R6b, R6c |
+| empty pid pinned | R7 |
+| no live-carrier check | R8 |
+
+**It cleans up after itself on any exit.** Process trees start in their own session
+and are killed by group. A double-forked grandchild keeps the group after pid 1
+adopts it, so the group kill takes it too. `atexit` handles a pass, a failure, an
+exception or Ctrl-C, and SIGTERM and SIGHUP are turned into a normal exit. A SIGTERM
+sent while the B-case tree was up left nothing running and no scratch directory.
 
 **The live half** follows `spawn-agent`'s rules for a minted worker:
 - `spawn` and `ready`, then a task that starts a background `sleep` and asks one
@@ -3449,7 +3479,11 @@ decoy is killed and reported as part of the tree.
 - Afterwards, no process carries the minted id, and the `sleep` is gone.
 
 Measured on cmux on 2026-12-07: `signalled 2 proven descendant(s)`, no `ORPHAN?`
-lines, and the surface was gone. On this CLI the background shell stayed in
+lines, and the surface was gone. A second run checked the review fixes live:
+- `answer` with a `--row` the cursor was not on was refused.
+- `answer` on an idle worker was refused.
+- `key` on the idle worker was sent without `--force`.
+- `close` signalled 2 proven descendants and nothing was left. On this CLI the background shell stayed in
 claude's tree (its ppid was claude). herdr is synthetic only (#43).
 
 ## 12. Teardown, and proof that nothing leaked

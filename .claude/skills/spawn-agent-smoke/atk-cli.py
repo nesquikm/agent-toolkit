@@ -12,12 +12,14 @@ tree it walked, skip a pid whose start time does not match, and only list an
 orphan. Run it from inside a Claude Code session: the ledger cases need me.py to
 name the caller. Exit 0 only if every case passes.
 """
+import atexit
 import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,32 @@ SK = os.path.abspath(sys.argv[1])
 ATK = os.path.join(SK, "lib", "atk.py")
 fails = 0
 tmp = tempfile.mkdtemp(prefix="atk-cli-")
+
+# Everything this harness starts is reaped on ANY exit -- a pass, a failed check, an
+# exception, Ctrl-C or a SIGTERM -- and the scratch directory goes with it. Process
+# trees are started in their own session, so one killpg takes the whole tree,
+# including a double-forked grandchild that pid 1 has adopted (it keeps the group).
+groups, procs = [], []
+
+
+def cleanup():
+    for g in groups:
+        try:
+            os.killpg(g, signal.SIGKILL)
+        except OSError:
+            pass
+    for p in procs:
+        try:
+            p.kill()
+            p.wait(timeout=2)
+        except Exception:
+            pass
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+atexit.register(cleanup)
+for _sig in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(_sig, lambda n, f: sys.exit(128 + n))  # sys.exit runs atexit; a bare kill would not
 SLOT = "AAAAAAAA-0000-4000-8000-000000000013"
 
 
@@ -87,7 +115,7 @@ rc, out, err = atk("spawn", "w1", repo, "--config-dir", unswept, "--dry-run")
 check("G8 --config-dir no lookup sweeps -> refused", rc == 1 and "sweep" in err, err)
 rc, out, err = atk("spawn", "w1", repo, "--config-dir", unswept, "--dry-run", CLAUDE_CONFIG_DIR=unswept)
 check("G9 --config-dir named by CLAUDE_CONFIG_DIR -> allowed, and it is on the line",
-      rc == 0 and ('CLAUDE_CONFIG_DIR="%s"' % os.path.realpath(unswept)) in out, err or out)
+      rc == 0 and ("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) in shlex.split(out), err or out)
 rc, out, err = atk("spawn", "w1", repo, "--config-dir", unswept, "--dry-run", CLAUDE_CONFIG_DIR=unswept,
                    HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9")
 check("G10 herdr + --config-dir -> refused, naming #43", rc == 1 and "#43" in err, err)
@@ -136,11 +164,13 @@ for flags, tag in variants:
         body = m.group(1) if m else ""
         has_pm, has_rc = "--permission-mode" in body, "--remote-control" in body
         if has_pm == ("--permission-mode" in flags) and has_rc == ("--remote-control" in flags):
-            want = (body.replace('\\"', '"').replace("$REPO", os.path.realpath(repo))
-                    .replace("${LEDGER%.tsv}.events", events).replace("$NAME", "w1")
-                    .replace("$SID", sid.group(1) if sid else "?"))
-    check("D cmux %s line == cmux.md's" % tag, len(cm) == 4 and want is not None and out.rstrip("\n") == want,
-          "want: %s\ngot:  %s" % (want, out.rstrip()))
+            want = shlex.split(body.replace('\\"', '"').replace("$REPO", os.path.realpath(repo))
+                               .replace("${LEDGER%.tsv}.events", events).replace("$NAME", "w1")
+                               .replace("$SID", sid.group(1) if sid else "?"))
+    # Token for token: atk.py shlex-quotes what the host file double-quotes.
+    check("D cmux %s line == cmux.md's, token for token" % tag,
+          len(cm) == 4 and want is not None and shlex.split(out) == want,
+          "want: %s\ngot:  %s" % (want, shlex.split(out)))
 for flags, tag in variants:
     rc, out, err = atk("spawn", "w1", repo, "--dry-run", *flags,
                        HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9")
@@ -178,8 +208,10 @@ orphan = int(os.read(r, 32)); os.wait()
 open(sys.argv[1], "w").write(" ".join(str(p) for p in [os.getpid()] + [k.pid for k in kids] + [orphan]))
 time.sleep(300)
 '''
-parent = subprocess.Popen([sys.executable, "-c", tree, pidfile])
+parent = subprocess.Popen([sys.executable, "-c", tree, pidfile], start_new_session=True)
+groups.append(parent.pid)
 decoy = subprocess.Popen(["sleep", "302"])          # alive, ours, NOT in the tree
+procs.append(decoy)
 for _ in range(50):
     if os.path.exists(pidfile) and open(pidfile).read().strip():
         break
@@ -215,13 +247,136 @@ check("B4 pid 1 and this process are never signalled", 1 not in killed and os.ge
 rep = atkmod.orphans(since, exclude=set(snap))
 check("B5 the escaped grandchild is listed as ORPHAN? and is still alive",
       any(l.startswith("ORPHAN? %d " % orphan) for l in rep) and alive(orphan), rep)
-for p in (orphan, decoy.pid):
-    try:
-        os.kill(p, 9)
-    except OSError:
-        pass
-decoy.wait()
+cleanup()
+check("B6 nothing the B cases started is left running",
+      not any(alive(p) for p in [leader, *kids, orphan]) and decoy.poll() is not None)
+tmp = tempfile.mkdtemp(prefix="atk-cli-")  # a fresh scratch dir for the cases below
 
-shutil.rmtree(tmp, ignore_errors=True)
+
+# --- the #45 review's must-fixes, one case each ----------------------------------
+def py(code, **kw):
+    """Run code against atk.py / the backends in a child with the test env."""
+    pre = ("import sys; sys.path[:0] = [%r, %r]\n" % (os.path.join(SK, "lib"), os.path.join(SK, "hosts")))
+    p = subprocess.run([sys.executable, "-c", pre + code], capture_output=True, text=True, env=env(**kw))
+    return p.returncode, p.stdout, p.stderr
+
+
+# 1. a path that is safe as given but resolves to shell syntax
+evil = os.path.join(tmp, 'x"; touch PWNED; "')
+os.makedirs(os.path.join(evil, ".git"))
+os.symlink(evil, os.path.join(tmp, "ok"))
+rc, out, err = atk("spawn", "w1", os.path.join(tmp, "ok"), "--dry-run")
+check("R1 a symlink whose target is shell syntax -> refused on the realpath",
+      rc == 1 and "resolves to an unsafe path" in err and not os.path.exists(os.path.join(tmp, "PWNED")), err or out)
+bang = os.path.join(tmp, "hi!there")
+os.makedirs(os.path.join(bang, ".git"))
+rc, out, err = atk("spawn", "w1", bang, "--dry-run")
+check("R1b a path with ! (history expansion in the typed shell) -> refused", rc == 1 and "bad REPO" in err, err)
+
+# 2. key forces only on a waiting worker; answer forces after reading the dialog
+rc, out, err = py("import atk, cmux_backend as c\n"
+                  "print(atk.key_force('waiting'), atk.key_force('idle'), atk.key_force('busy'))\n"
+                  "print(' '.join(c.send_key_args('surface:9', 'enter', False)))\n"
+                  "print(' '.join(c.send_key_args('surface:9', 'enter', True)))")
+lines = out.splitlines()
+check("R2 key: --force only when waiting, and never otherwise",
+      rc == 0 and lines[:1] == ["True False False"] and "--force" not in lines[1] and "--force" in lines[2], out + err)
+
+# 3. key and answer refuse a ledger whose .owner is not this session's
+LED2 = os.path.join(tmp, "spawn-agent", SLOT + ".tsv")
+os.makedirs(os.path.dirname(LED2), exist_ok=True)
+open(LED2, "w").write("w1\tSURF\tPANE\tspawned\t11111111-1111-4111-8111-111111111111\t-\tcmux\n")
+open(os.path.splitext(LED2)[0] + ".owner", "w").write("00000000-0000-0000-0000-000000000000")
+rc, out, err = atk("key", "w1", "enter")
+check("R3 key into the previous run's ledger (foreign .owner) -> refused before any host call",
+      rc == 1 and "owned.py exit" in err, err)
+rc, out, err = atk("answer", "w1", "--question", "x", "--row", "y")
+check("R3b answer, same ledger -> refused", rc == 1 and "owned.py exit" in err, err)
+os.remove(os.path.splitext(LED2)[0] + ".owner")
+rc, out, err = atk("key", "w1", "enter")
+check("R3c key with no .owner at all -> refused", rc == 1 and "owned.py exit" in err, err)
+
+# 4. the row regex is grouped and only the cursor line counts
+scr = "Pick one\n❯ 1. ALPHA\n  2. BRAVO\n"
+rc, out, err = py("import atk, json\nscr = %r\n"
+                  "print(json.dumps([bool(atk.highlighted(scr, r)) for r in "
+                  "['2. BRAVO|BRAVO', '2\\\\. BRAVO', '1\\\\. ALPHA', '2\\\\. BRAVO|1\\\\. ALPHA']]))" % scr)
+check("R4 --row: an alternation cannot match an un-highlighted line",
+      rc == 0 and out.strip() == "[false, false, true, true]", out + err)
+
+# 5. appends and rewrites in parallel lose nothing
+LED3 = os.path.join(tmp, "race", "led.tsv")
+os.makedirs(os.path.dirname(LED3))
+open(LED3, "w").write("w0\tA\tB\tspawned\tS\t-\tcmux\n")
+code = ("import atk, sys, time\nled, i = sys.argv[1], int(sys.argv[2])\n"
+        "for k in range(15):\n"
+        "    if i % 2: atk.append_row(led, ['w%d-%d' % (i, k), 'A', 'B', 'spawned', 'S', '-', 'cmux'])\n"
+        "    else: atk.update_rows(led, lambda rows: [r[:5] + [str(i * 100 + k)] + r[6:] if r[0] == 'w0' else r for r in rows])\n")
+pre = "import sys; sys.path[:0] = [%r, %r]\n" % (os.path.join(SK, "lib"), os.path.join(SK, "hosts"))
+ps = [subprocess.Popen([sys.executable, "-c", pre + code, LED3, str(i)]) for i in range(16)]
+for p in ps:
+    p.wait()
+names = {l.split("\t")[0] for l in open(LED3)}
+want = {"w0"} | {"w%d-%d" % (i, k) for i in range(1, 16, 2) for k in range(15)}
+check("R5 8 writers appending x 8 rewriting in parallel -> all %d rows survive" % len(want),
+      names == want, "missing %d: %s" % (len(want - names), sorted(want - names)[:5]))
+
+# 6. herdr close: tab only when the worker's pane is alone in it
+bindir = os.path.join(tmp, "bin")
+os.makedirs(bindir)
+fake = os.path.join(bindir, "herdr")
+open(fake, "w").write("""#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+st = json.load(open(os.environ["FAKE_HERDR"]))
+open(os.environ["FAKE_HERDR"] + ".log", "a").write(" ".join(a) + "\\n")
+if a[:2] == ["pane", "get"]:
+    tab = st["tabs"].get(a[2])
+    if tab is None: print(json.dumps({"error": {"code": "pane_not_found"}})); sys.exit(1)
+    print(json.dumps({"result": {"pane": {"pane_id": a[2], "tab_id": tab}}, "type": "pane_info"}))
+elif a[:2] == ["pane", "list"]:
+    if st.get("garbled"): print("not json"); sys.exit(0)
+    print(json.dumps({"result": {"panes": [{"pane_id": p, "tab_id": t} for p, t in st["tabs"].items()]}}))
+else:
+    print(json.dumps({"type": "ok"}))
+""")
+os.chmod(fake, 0o755)
+
+
+def herdr_close(tabs, garbled=False):
+    stf = os.path.join(tmp, "herdr-%d.json" % len(os.listdir(tmp)))
+    json.dump({"tabs": tabs, "garbled": garbled}, open(stf, "w"))
+    rc, out, err = py("import herdr_backend as h\nprint(h.close('w9:p5', lambda: True))",
+                      HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                      FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+    log = open(stf + ".log").read().splitlines() if os.path.exists(stf + ".log") else []
+    return [l for l in log if l.endswith(("close w9:t5", "close w9:p5"))], err
+
+
+got, err = herdr_close({"w9:p1": "w9:t1", "w9:p5": "w9:t5"})
+check("R6 herdr: worker alone in its tab -> tab close", got == ["tab close w9:t5"], (got, err))
+got, err = herdr_close({"w9:p1": "w9:t1", "w9:p5": "w9:t5", "w9:p6": "w9:t5"})
+check("R6b herdr: the user split the worker's tab -> only the worker's pane closes", got == ["pane close w9:p5"], (got, err))
+got, err = herdr_close({"w9:p1": "w9:t1", "w9:p5": "w9:t5"}, garbled=True)
+check("R6c herdr: panes cannot be counted -> only the worker's pane closes", got == ["pane close w9:p5"], (got, err))
+
+# 7. ready never pins an empty pid
+open(LED2, "w").write("w1\tSURF\tPANE\tspawned\tsid\t-\tcmux\n")
+rc, out, err = py("import atk\ntry:\n    atk.pin_pid(%r, 'w1', '')\nexcept atk.Refuse as e:\n    print('refused', e)" % LED2)
+check("R7 ready: an empty pid is refused and the row keeps '-'",
+      out.startswith("refused") and open(LED2).read().split("\t")[5] == "-", out + err)
+
+# 8. close refuses an unregistered worker that is still alive
+me = subprocess.run([sys.executable, os.path.join(SK, "lib", "me.py"), "sessionId"],
+                    capture_output=True, text=True).stdout.strip()
+SID8 = "22222222-2222-4222-8222-222222222222"
+carrier = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "--session-id", SID8])
+procs.append(carrier)
+open(LED2, "w").write("w8\tSURF\tPANE\tspawned\t%s\t%d\tcmux\n" % (SID8, carrier.pid))
+open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
+rc, out, err = atk("close", "w8")
+check("R8 close: alive but unregistered -> refused without --busy-ok",
+      bool(me) and rc == 1 and "not registered" in err and carrier.poll() is None, err or out)
+
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
