@@ -1320,10 +1320,17 @@ def answer_landed(mark, still, answered_ask, tx_ms, pending=()):
 # (about 10 ms BEFORE the registry's `waiting`), "post" as the answer lands, and
 # "start" on every SessionStart. The registry stays the fallback and the only
 # source for everything else -- ATTN, DONE, GATE, GONE. What the events add is
-# that a question is no longer something a 2 s poll can sample past: an id that
-# opened is reported once, whatever the registry said in between, and an id that
-# was answered ends that wait even while the registry still says `waiting`.
+# that a question is no longer something a 2 s poll can sample past: an id still
+# open at a poll is reported once, whatever the registry said in between, and an
+# id that was answered ends that wait even while the registry still says
+# `waiting`. (An id opened AND answered between two polls gets no ASK: nobody is
+# being waited on any more. Same as before the events.)
 EVENT_TAIL = 256 * 1024
+# How much later than a "pre" a non-waiting registry write must be to prove the
+# dialog closed. The pre precedes its `waiting` by ~10 ms (measured 2026-12-07);
+# a second covers that race many times over, and a question interrupted within
+# it is still retired by the idle sighting that follows.
+EVENT_SETTLE_S = 1.0
 
 
 def events_dir(ledger):
@@ -1385,13 +1392,15 @@ def read_events(root, sids, cache):
     return ev
 
 
-def live_event_asks(ev, idle_t):
+def live_event_asks(ev, floor_t):
     """{id: (t, hint)} of questions the events say are open right now.
 
-    Open means a "pre" with no "post". Two things retire one without a post: the
-    worker being seen idle after it opened (no dialog survives an idle -- an
-    interrupted question never gets its PostToolUse), and a SessionStart after it
-    (a resume, /clear or /compact starts the session over).
+    Open means a "pre" with no "post". An interrupted question never gets its
+    PostToolUse, so two things retire one without it. `floor_t` is the first:
+    the latest moment this watcher has proof no dialog was open -- the worker
+    seen idle, or a registry write of a non-waiting status from after the pre
+    (see event_floor). The second is a SessionStart after it (a resume, /clear
+    or /compact starts the session over).
     """
     if not ev:
         return {}
@@ -1399,8 +1408,25 @@ def live_event_asks(ev, idle_t):
     return {
         i: v
         for i, v in ev["pre"].items()
-        if i not in ev["post"] and v[0] > idle_t and v[0] > last_start
+        if i not in ev["post"] and v[0] > floor_t and v[0] > last_start
     }
+
+
+def event_floor(state, mark, prev):
+    """Raise a worker's retirement floor from this poll's registry read.
+
+    A registry record in a non-blocked state whose statusUpdatedAt is newer
+    than a pre (plus EVENT_SETTLE_S) means that dialog closed, answered or not.
+    Reading the mark rather than relying on an idle sighting matters to a
+    re-armed watcher, which has seen nothing: without it, a question
+    interrupted by Esc before the re-arm was reported as a fresh ASK every
+    time (#44 review, P1). Kept as a running maximum, so a later unrelated
+    `waiting` cannot bring a retired pre back.
+    """
+    if state in ("ask", "attn") or mark is None:
+        return prev
+    mark_s = mark / 1000.0 if mark > 1e11 else float(mark)
+    return max(prev, mark_s - EVENT_SETTLE_S)
 
 
 def event_answered(ev, mark):
@@ -1610,8 +1636,9 @@ def main():
     dead_asks = {}
     # Worker-side events (see read_events). `ev_said` holds the question ids
     # each worker already has an ASK for, from either source, so the registry's
-    # later `waiting` for the same call is silent. `ev_idle` is the wall time
-    # each worker was last seen idle, which retires questions opened before it.
+    # later `waiting` for the same call is silent. `ev_idle` is each worker's
+    # retirement floor (wall time): the last idle sighting, or a non-waiting
+    # registry write newer than a pre (event_floor). A pre older than it is dead.
     ev_root = events_dir(ledger)
     ev_cache, ev_said, ev_idle = {}, {}, {}
     warned_hookless = False
@@ -1686,6 +1713,7 @@ def main():
             if state == "idle":
                 reminders.pop(name, None)  # idle ends every wait
                 ev_idle[name] = time.time()
+            ev_idle[name] = event_floor(state, mark, ev_idle.get(name, 0.0))
             src = sources.get(name) or (None, None, None)
             ev = read_events(ev_root, (src[2], names.get(name, ("",))[0]), ev_cache)
             ev_open = live_event_asks(ev, ev_idle.get(name, 0.0))

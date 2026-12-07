@@ -607,7 +607,11 @@ holds the question and its header, and never the options or the answer. A sessio
 launched without the variable, which means every session a human started, makes the
 hook exit at once without writing anything. The watcher reads the directory if it
 exists (see `ASK` under the watcher's signals), and teardown deletes it with the
-ledger.
+ledger. The hook writes only into a real directory owned by its own uid, never
+through a symlink. Anything the worker starts inherits the variable, such as a
+`claude -p` from its Bash tool, and that child's log lands in the same directory.
+That is harmless: the watcher reads only the session ids your ledger row and the
+registry match to your worker.
 
 
 ```
@@ -1385,12 +1389,16 @@ are worker signals** — one named worker, one state change:
   `AskUserQuestion` opens and a `post` event when the answer lands, each keyed by the
   call's `tool_use_id` (the ledger section has the path). The `pre` hook fires about
   10 ms before the registry says `waiting` (measured 2026-12-07). The watcher reports
-  every open `pre` it has not yet reported as an `ASK`, even when no poll ever saw the
-  registry in `waiting`. When the registry's `waiting` arrives for that same call, it
+  every `pre` still open at a poll, and not yet reported, as an `ASK`, even when no
+  poll ever saw the registry in `waiting`. A question opened and answered between two
+  polls gets no line, because by then nobody is waiting on it. When the registry's `waiting` arrives for that same call, it
   prints nothing, so one question is still one `ASK`. A `post` newer than the wait
-  ends it, even while the registry is still catching up. An open `pre` is retired once
-  the worker is seen idle afterwards, or once the session restarts (a `start` event),
-  so a question cancelled by Esc or `/clear` does not hang around. With no events
+  ends it, even while the registry is still catching up. A `pre` that never gets its
+  `post` (Esc) is retired by any of three things: the worker seen idle after it, a
+  registry write of a non-waiting status more than a second newer than it, or a
+  session restart (a `start` event). The registry check is what lets a watcher armed
+  after the Esc stay quiet. Without it, every re-arm reported the cancelled question
+  as new. With no events
   directory at all, the watcher behaves exactly as it did before.
 - `ATTN <name>` — suspended on anything else a human must clear: a permission
   prompt, a plan approval, a held peer message, a Claude Code dialog. Not an

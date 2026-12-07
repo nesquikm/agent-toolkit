@@ -31,6 +31,7 @@ that is doing someone else's work.
 import json
 import os
 import re
+import stat
 import sys
 import time
 
@@ -67,7 +68,16 @@ def main():
         os.mkdir(root, 0o700)
     except FileExistsError:
         pass
-    fd = os.open(os.path.join(root, sid.lower() + ".jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    # Never write into a directory someone else prepared. Where the ledger
+    # directory is shared (Linux, TMPDIR unset: /tmp/spawn-agent), another user
+    # could create <slot>.events first, or a symlink by that name. The file
+    # would still be 0600, but they could fill or remove it. So: a real
+    # directory, owned by us, or nothing.
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.path.join(root, sid.lower() + ".jsonl"), flags, 0o600)
     try:
         os.write(fd, (json.dumps(line) + "\n").encode())
     finally:

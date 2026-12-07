@@ -3316,7 +3316,7 @@ W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-events.py" "$W"
 ```
 
-PASS is **exit 0** and fifteen `PASS` lines ending in `FAILURES: 0`. It finds
+PASS is **exit 0** and eighteen `PASS` lines ending in `FAILURES: 0`. It finds
 `worker-event.py` next to the watcher.
 
 What it guards is #40, together with the stale half of #39. Each poll the watcher
@@ -3333,6 +3333,10 @@ each registry write. The ids the hook reports are the ones the transcript record
   stale wait: a `post` newer than the registry's mark ends that wait before any line is
   printed. **W6** and **W7** retire a question that never got its `post` (Esc, or a
   restart): seeing the worker idle retires it, and so does a later `SessionStart`.
+  **W11** is a watcher armed *after* an Esc, which never saw that idle. The registry's
+  busy write, newer than the `pre`, retires the question, so the re-arm prints no
+  ghost `ASK`. **W12** checks that the retirement sticks when an unrelated `waiting`
+  follows. Both came from review of the first version, which failed them.
   **W10** is a torn line from a hook that was killed mid-write.
 - **W2** and **W5** hold the de-duplication: hook, transcript and registry together
   still give one `ASK` per question. **W8** is a run that opted in but whose worker's
@@ -3340,14 +3344,16 @@ each registry write. The ids the hook reports are the ones the transcript record
   old line): the registry still reports every question, and one `WARN` says why.
   **W9** is a run with no events directory at all, and its output is identical to
   before.
-- **H1–H5** run the hook itself. With the variable unset it writes nothing and prints
+- **H1–H6** run the hook itself. With the variable unset it writes nothing and prints
   nothing. It never records the options or the answer, it creates the directory with
   mode 0700, it ignores every other tool, a session id shaped like a path, and junk
-  input, and it exits 0 every time.
+  input, and it writes nothing through a symlink planted where the directory should
+  be (H6). It exits 0 every time.
 
-**Run against main's watcher at 53a404e, it fails six of the ten W cases**: W1, W3,
-W4, W6, W8 and W10. W2, W5, W7 and W9 pass there too, because they are guarantees,
-not fixes. That contrast is the check.
+**Run against main's watcher at 53a404e, it fails six of the twelve W cases**: W1,
+W3, W4, W6, W8 and W10. W2, W5, W7, W9, W11 and W12 pass there too, because they are
+guarantees, not fixes. Against the first version of this change (f8522ff) it fails
+exactly W11, W12 and H6. That contrast is the check.
 
 ### 11j. Stream flags, and the watcher's own end — *synthetic*
 

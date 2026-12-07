@@ -207,6 +207,23 @@ r.tx_line(result("toolu_n2")); r.reg("busy", mark=now_ms()); hold()
 r.reg("idle", mark=now_ms()); hold()
 check("W9 no event dir -> unchanged, no WARN", r.finish(), [Q("n1?"), Q("n2?"), DONE])
 
+# W11. A watcher re-armed after a question was interrupted (Esc, then a new
+#      instruction): the pre has no post and no start after it, and this
+#      watcher never saw the idle in between. The registry's busy write, newer
+#      than the pre, is the proof the dialog closed. (#44 review, P1.)
+t0 = time.time()
+r = Rig(pre_events=[dict(ev="pre", id="toolu_old", q="interrupted long ago?", t=t0 - 600)])
+r.reg("busy", mark=now_ms()); hold(5)
+check("W11 re-arm over an interrupted pre -> no ghost ASK", r.finish(), [])
+
+# W12. Retirement sticks: a later, unrelated `waiting` does not bring the dead
+#      pre back. Only the new question is reported.
+r = Rig(pre_events=[dict(ev="pre", id="toolu_dead", q="dead?", t=t0 - 600)])
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.event("pre", "toolu_new", "new?"); r.tx_line(use("toolu_new", "new?"))
+r.reg("waiting", "input needed", now_ms()); hold()
+check("W12 retired pre stays retired under a new wait", r.finish(), [Q("new?")])
+
 # W10. A torn line (a hook killed mid-write) costs that line only.
 r = Rig()
 r.reg("busy", mark=now_ms()); hold()
@@ -258,6 +275,16 @@ rc2, out2 = subprocess.run([sys.executable, HOOK], input="not json", text=True, 
 check("H4 other tool, bad session id, junk payload -> nothing written, rc 0",
       (len(open(f).read().splitlines()), sorted(os.listdir(root)), rc, out, rc2),
       (2, [SID + ".jsonl"], 0, "", 0))
+
+# H6. A directory that is not ours to write into: a symlink planted where the
+#     events dir goes (another user on a shared /tmp would do this) gets nothing.
+d2 = tempfile.mkdtemp(prefix="hook-")
+target = os.path.join(d2, "elsewhere"); os.mkdir(target)
+planted = os.path.join(d2, "led.events"); os.symlink(target, planted)
+rc, out = hook(ASKP, planted)
+check("H6 events path is a symlink -> rc 0, nothing written through it",
+      (rc, out, os.listdir(target)), (0, "", []))
+shutil.rmtree(d2, ignore_errors=True)
 
 hook({"session_id": SID, "hook_event_name": "SessionStart", "source": "compact"}, root)
 last = json.loads(open(f).read().splitlines()[-1])
