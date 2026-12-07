@@ -2486,11 +2486,20 @@ python3 "$A" close  <name> [--busy-ok]
 - **key** and **answer** require `owned.py` to answer 0 first, so the `.owner`
   sidecar must name this session and a reused slot cannot reach the previous run's
   worker. Then they run the occupant check, and refuse the caller's own slot.
-  `key` passes cmux's `--force` only when the worker is `waiting`, so it never
-  types over a draft or answers a dialog blind. `answer` requires `waiting`. It
-  checks the question and that the cursor line itself matches `--row`, then
-  presses the key.
-- **close** refuses a worker that is not `idle` unless `--busy-ok` is passed. A
+  `key` never forces on a worker that is not `waiting`, so it never types over a
+  draft. On a `waiting` worker it forces `pageup` and `pagedown`, which select
+  nothing. Any other key is forced only after a screen read shows the dialog's
+  cursor row. To select a row, use `answer`: it requires `waiting`, checks the
+  question and that the cursor line itself matches `--row`, then presses the key.
+  **Neither can reach a dialog shown before the worker registers**, such as a
+  folder-trust gate on first launch, because both need `owned.py` to answer 0.
+  If `ready` times out on one, read the screen and clear it with the host file's
+  keystroke command, as "Two gates can hold a worker before it ever registers"
+  describes.
+- **close** refuses a worker that is not `idle` unless `--busy-ok` is passed. With
+  `--busy-ok`, a worker that never registered is still found by the process whose
+  argv carries its minted id, even if its slot is gone, and that tree is reaped.
+  This is sound because only this run holds that id. A
   worker with a background shell reads `shell`, not `idle`. A worker that is alive
   but not registered, found by its minted id, is refused the same way. On herdr it
   closes the whole tab only when the worker's pane is alone in it; otherwise it
