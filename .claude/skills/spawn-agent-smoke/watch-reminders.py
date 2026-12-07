@@ -523,7 +523,10 @@ live38 = ("GHX83X (app-version-gate: forced update) is built and its gate passes
 h9 = [
     (live38, None, "Cases pass: app-version-gate 11/11"),
     ("All tests pass: yes, ship?", None, "pass: yes, ship?"),
-    ("PASS: app-version-gate", None, "PASS: app-version-gate"),
+    ("Pass: app-version-gate", None, "Pass: app-version-gate"),
+    # ALL CAPS is env/config style -- a label, so it stays strong.
+    ("PASS: letmein", "letmein", "PASS: [redacted]"),
+    ("PASS: app-version-gate", "app-version-gate", None),
     ("Login with pass: hunter2x9?", "hunter2x9", "pass: [redacted]"),
     ("db pass='quoted'?", "quoted", None),
     ("Set pass=hunter2?", "hunter2", None),

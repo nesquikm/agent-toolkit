@@ -655,11 +655,12 @@ _WEAK = re.compile(r"(?i)token|auth|session")
 # Anything else carrying `pass` stays strong and always redacts, as in v0.12.4:
 # an identifier label (`db_pass:`, `DB_PASS:`, `MYSQL_PASS:`, `pass_word:`), a
 # label written without the space (`pass:letmein`) or with one before the colon
-# (`pass : x`), a quoted label, an assignment (`pass=`), and `password`, `passwd`
+# (`pass : x`), ALL CAPS (`PASS: x`, which in env and config style is a label,
+# not a word), a quoted label, an assignment (`pass=`), and `password`, `passwd`
 # and `passphrase` in every form. The first version of this fix weakened the
 # keyword wherever it was found and leaked every identifier shape above (review
 # of #41, 2026-12-07).
-_BARE_PASS = re.compile(r"(?i)pass:[ \t]+")
+_BARE_PASS = re.compile(r"[Pp]ass:[ \t]+")
 SECRET_KV = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"([A-Za-z0-9_-]*?" + _KEY + r"(?:[A-Za-z0-9_]|\s+key\b)*[\"']?\s*([:=])\s*)"

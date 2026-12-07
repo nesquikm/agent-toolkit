@@ -3233,8 +3233,8 @@ the question sat until a human found it. Three groups:
   `pass` is weak only as the bare prose word `pass: `, and then only a secret-shaped
   value is redacted: four or more digits (a PIN), or one with a digit or a symbol beyond
   `-` and `_`. Every other shape stays strong, as in v0.12.4: identifier labels
-  (`db_pass:`, `DB_PASS:`, `MYSQL_PASS:`, `pass_word:`), the unspaced `pass:letmein`,
-  `pass : x`, quoted labels, `pass=`, and `password`, `passwd` and `passphrase`. The
+  (`db_pass:`, `DB_PASS:`, `MYSQL_PASS:`, `pass_word:`), ALL-CAPS `PASS:`, the unspaced
+  `pass:letmein`, `pass : x`, quoted labels, `pass=`, and `password`, `passwd` and `passphrase`. The
   first version of the fix leaked every identifier shape. Review caught that, and H9
   now lists each one.
 - **R14, an answered question is not a wait (#39).** In the live case the registry
