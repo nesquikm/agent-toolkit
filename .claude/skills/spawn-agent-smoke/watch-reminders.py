@@ -547,6 +547,9 @@ h9 = [
     # Four or more digits after a bare `pass:` is a PIN; a small count is prose.
     ("pass: 1234", "1234", "pass: [redacted]"),
     ("All pass: 42 tests", None, "All pass: 42 tests"),
+    # Short letter+digit values are password-shaped too (review nit on #41).
+    ("pass: Pa55", "Pa55", "pass: [redacted]"),
+    ("wifi pass: abc1?", "abc1", None),
 ]
 bad = []
 for text, leak, keep in h9:

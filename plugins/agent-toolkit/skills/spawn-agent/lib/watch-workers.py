@@ -716,6 +716,11 @@ def _secret_shaped(v):
     # while `All pass: 42 tests` keeps its count.
     if re.fullmatch(r"[0-9]{4,}", v):
         return True
+    # Letters AND digits together, from four characters up, is a password shape
+    # (`Pa55`, `abc1`) however short -- review nit on #41. `11/11` has no letter
+    # and `42` is two characters, so a count still reads as the sentence it is.
+    if len(v) >= 4 and re.search(r"[A-Za-z]", v) and re.search(r"[0-9]", v):
+        return True
     return len(v) >= 6 and bool(re.search(r"[0-9]|[^A-Za-z_-]", v))
 
 
