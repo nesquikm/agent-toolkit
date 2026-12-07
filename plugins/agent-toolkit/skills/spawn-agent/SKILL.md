@@ -1396,8 +1396,9 @@ are worker signals** — one named worker, one state change:
   ends it, even while the registry is still catching up. A `pre` that never gets its
   `post` (Esc) is retired by any of three things: the worker seen idle after it, a
   registry write of a non-waiting status more than a second newer than it, or a
-  session restart (a `start` event). The registry check is what lets a watcher armed
-  after the Esc stay quiet. Without it, every re-arm reported the cancelled question
+  session restart (a `start` event). While the registry reads `attn`, a `pre` older
+  than that wait is not the dialog on screen and is not reported. The registry check
+  is what lets a watcher armed after the Esc stay quiet. Without it, every re-arm reported the cancelled question
   as new. With no events
   directory at all, the watcher behaves exactly as it did before.
 - `ATTN <name>` — suspended on anything else a human must clear: a permission

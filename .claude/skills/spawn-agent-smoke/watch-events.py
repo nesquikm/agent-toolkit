@@ -224,6 +224,45 @@ r.tx_line(prompt("go")); r.event("pre", "toolu_new", "new?"); r.tx_line(use("too
 r.reg("waiting", "input needed", now_ms()); hold()
 check("W12 retired pre stays retired under a new wait", r.finish(), [Q("new?")])
 
+# W13. Re-armed while the worker sits on a permission prompt, with an Esc'd
+#      question from before on disk: the first sighting is `attn`, and the old
+#      pre is not the dialog on screen. ATTN only, no ghost. (#44 re-check, D.)
+ATTN = "ATTN " + NAME
+r = Rig(pre_events=[dict(ev="pre", id="toolu_d", q="old d?", t=t0 - 600)])
+r.reg("waiting", "permission prompt", now_ms()); hold(3)
+r.reg("busy", mark=now_ms()); hold(3)
+check("W13 re-arm on attn over an interrupted pre -> ATTN, no ghost ASK", r.finish(), [ATTN])
+
+# W14. A real question still open when the registry shows `attn` mid-dialog
+#      (step 0 saw a permission_prompt Notification ~6 s into one): one ASK, and
+#      when the registry reads `ask` again for the same call it stays one.
+r = Rig()
+r.reg("busy", mark=now_ms()); hold()
+r.tx_line(prompt("go")); r.event("pre", "toolu_r", "real?"); r.tx_line(use("toolu_r", "real?"))
+r.reg("waiting", "input needed", now_ms()); hold()
+time.sleep(1.2); r.reg("waiting", "permission prompt", now_ms()); hold()
+r.reg("waiting", "input needed", now_ms()); hold()
+r.event("post", "toolu_r"); r.tx_line(result("toolu_r")); r.reg("busy", mark=now_ms()); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("W14 attn mid-question -> still one ASK for it", r.finish(), [Q("real?"), ATTN, DONE])
+
+# W15. A question that opens while the registry still reads `attn` (its pre is
+#      newer than the attn mark) is reported, not cut off.
+r = Rig()
+r.reg("waiting", "permission prompt", now_ms()); hold()
+time.sleep(1.2); r.event("pre", "toolu_f", "fresh?"); hold()
+check("W15 pre newer than the attn mark -> ASK", r.finish(), [ATTN, Q("fresh?")])
+
+# W16. Why the attn cutoff is per poll and not a raised floor: re-armed while a
+#      real question shows `attn`, with the transcript not yet holding the call.
+#      When the registry reads `ask` again, the event still knows the question.
+#      A floor raised on attn would leave only the registry, which here can
+#      give a bare ASK.
+r = Rig(pre_events=[dict(ev="pre", id="toolu_o", q="open?", t=time.time() - 3)])
+r.reg("waiting", "permission prompt", now_ms()); hold(3)
+r.reg("waiting", "input needed", now_ms()); hold(3)
+check("W16 attn seen first mid-question -> the later ASK keeps its question", r.finish(), [ATTN, Q("open?")])
+
 # W10. A torn line (a hook killed mid-write) costs that line only.
 r = Rig()
 r.reg("busy", mark=now_ms()); hold()

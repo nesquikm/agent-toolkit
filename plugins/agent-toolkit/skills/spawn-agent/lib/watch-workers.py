@@ -1429,6 +1429,23 @@ def event_floor(state, mark, prev):
     return max(prev, mark_s - EVENT_SETTLE_S)
 
 
+def attn_cutoff(state, mark, floor):
+    """The floor for THIS poll only, while the registry says `attn`.
+
+    An attn wait is a dialog that is not a question, so a pre older than the
+    attn mark (minus EVENT_SETTLE_S) is not the dialog on screen; reporting it
+    would be the re-arm ghost again, through a first sighting of `attn` (#44
+    re-check, R1). Not folded into the running floor: whether the registry can
+    read `attn` while a question is genuinely open is unmeasured (step 0 saw a
+    permission_prompt Notification ~6 s into one), so the next `ask` read must
+    still see that question as open.
+    """
+    if state != "attn" or mark is None:
+        return floor
+    mark_s = mark / 1000.0 if mark > 1e11 else float(mark)
+    return max(floor, mark_s - EVENT_SETTLE_S)
+
+
 def event_answered(ev, mark):
     """Did an answer land after this registry wait was written, with nothing
     open since? Then the `waiting` being read is the one that answer ended."""
@@ -1716,7 +1733,7 @@ def main():
             ev_idle[name] = event_floor(state, mark, ev_idle.get(name, 0.0))
             src = sources.get(name) or (None, None, None)
             ev = read_events(ev_root, (src[2], names.get(name, ("",))[0]), ev_cache)
-            ev_open = live_event_asks(ev, ev_idle.get(name, 0.0))
+            ev_open = live_event_asks(ev, attn_cutoff(state, mark, ev_idle.get(name, 0.0)))
             said = ev_said.setdefault(name, set())
             fresh_ids = [i for i in sorted(ev_open, key=lambda i: ev_open[i][0]) if i not in said]
             if fresh_ids and state != "idle":

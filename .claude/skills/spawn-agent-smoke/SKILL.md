@@ -3316,7 +3316,7 @@ W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-events.py" "$W"
 ```
 
-PASS is **exit 0** and eighteen `PASS` lines ending in `FAILURES: 0`. It finds
+PASS is **exit 0** and twenty-two `PASS` lines ending in `FAILURES: 0`. It finds
 `worker-event.py` next to the watcher.
 
 What it guards is #40, together with the stale half of #39. Each poll the watcher
@@ -3337,6 +3337,14 @@ each registry write. The ids the hook reports are the ones the transcript record
   busy write, newer than the `pre`, retires the question, so the re-arm prints no
   ghost `ASK`. **W12** checks that the retirement sticks when an unrelated `waiting`
   follows. Both came from review of the first version, which failed them.
+  **W13** is the same ghost reached through a re-arm whose first sighting is `attn`
+  (a permission prompt). An `attn` wait is not a question, so any pre older than the
+  attn mark is cut off for that poll. **W14–W16** show why the cut-off lasts one poll
+  and never raises the floor. A real question that shows `attn` mid-dialog is still
+  one `ASK` (W14). A question opened after the attn mark is reported (W15). And when
+  a re-arm first sees a live question as `attn`, the later `ASK` still carries its
+  text from the event (W16). A raised floor fails W16 with a bare `ASK`: the
+  mutation was run.
   **W10** is a torn line from a hook that was killed mid-write.
 - **W2** and **W5** hold the de-duplication: hook, transcript and registry together
   still give one `ASK` per question. **W8** is a run that opted in but whose worker's
@@ -3350,10 +3358,12 @@ each registry write. The ids the hook reports are the ones the transcript record
   input, and it writes nothing through a symlink planted where the directory should
   be (H6). It exits 0 every time.
 
-**Run against main's watcher at 53a404e, it fails six of the twelve W cases**: W1,
-W3, W4, W6, W8 and W10. W2, W5, W7, W9, W11 and W12 pass there too, because they are
-guarantees, not fixes. Against the first version of this change (f8522ff) it fails
-exactly W11, W12 and H6. That contrast is the check.
+**Run against main's watcher at 53a404e, it fails nine of the sixteen W cases**: W1,
+W3, W4, W6, W8, W10, W14, W15 and W16. The other seven pass there too, because they
+are guarantees, not fixes. Against the first version of this change (f8522ff) it
+fails exactly W11, W12, W13, W16 and H6. Against the second (ac94cae) it fails exactly
+W13 and W16: on that version the event `ASK` for W16's question fires during the
+`attn` read and lands ahead of the `ATTN` line. That contrast is the check.
 
 ### 11j. Stream flags, and the watcher's own end — *synthetic*
 
