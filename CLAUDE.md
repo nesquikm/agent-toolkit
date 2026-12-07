@@ -15,7 +15,8 @@ The marketplace is deliberately named for agents, not for any one terminal. `cmu
 plugins/agent-toolkit/                   → The plugin (the only thing that ships)
 ├── .claude-plugin/plugin.json           → Plugin manifest
 ├── hooks/                               → plugin-level hooks; auto-discovered, not per-skill
-│   ├── hooks.json                       → PreToolUse on SendMessage → the guard
+│   ├── hooks.json                       → PreToolUse on SendMessage → the guard; SessionStart and
+│   │                                      Pre/PostToolUse on AskUserQuestion → lib/worker-event.py
 │   └── spawn-agent-guard.py             → asks before a send lands in a session
 │                                          this run cannot prove it spawned
 └── skills/
@@ -26,6 +27,7 @@ plugins/agent-toolkit/                   → The plugin (the only thing that shi
         │   ├── occupant.py              → is our worker still the one in that slot?
         │   ├── owned.py                 → ledger row → a session this run PROVABLY spawned
         │   ├── peer.py                  → is a name already taken? (pre-launch only)
+        │   ├── worker-event.py          → hook, inside a spawned worker: logs its questions as events
         │   └── watch-workers.py         → polls the peer registry → one line per worker state change
         └── hosts/                       → one file per terminal; you read exactly one
             ├── cmux.md                  → placement, launch, keys, close — cmux

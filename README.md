@@ -89,6 +89,10 @@ Three properties are worth knowing before you install it:
 
 
 
+### The question hook — inside spawned workers only
+
+The same `hooks/hooks.json` also wires `skills/spawn-agent/lib/worker-event.py` onto `SessionStart` and onto `PreToolUse` and `PostToolUse` for `AskUserQuestion`. It runs in every session that has the plugin enabled, and it scopes itself: if `AGENT_TOOLKIT_EVENTS` is not set, it exits 0 at once without reading or writing anything. Only spawn-agent's launch lines set that variable, so a session you start by hand never writes a byte. A process started inside a worker inherits it, and its log lands in the run's directory, where the watcher never reads it. In a spawned worker, it appends one line per question event to the run's events directory beside the ledger: the question and its header, keyed by the call's id, and never the options or the answer. The watcher reads that line, so a question is reported when it opens instead of when a poll happens to catch it. Teardown deletes the directory together with the ledger. The `python3`-on-`PATH` caveat above applies to it too. If the hook cannot run, the watcher falls back to polling and prints one `WARN` saying so.
+
 ## Conventions
 
 - **Host-specific material lives in a host file, not in a host-specific skill.** A skill that needs a terminal keeps a bare name and ships `hosts/<host>.md`; the core text never names a command. That is what keeps one trigger for "spawn an agent" instead of two skills competing to answer it.

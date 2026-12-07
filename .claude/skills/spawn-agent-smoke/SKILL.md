@@ -2031,6 +2031,48 @@ shell *script* gets the second one. That gap is why the test is `python3` + `uni
 this repo's only scripting dependency, and why a guard that looked repaired interactively
 would have shipped broken.
 
+### 7j. Every launch line hands the worker its events directory — *static*
+
+The watcher reports a question as it opens only if the worker's hook knows where to
+write, and only the launch line tells it: `AGENT_TOOLKIT_EVENTS`, set to
+`${LEDGER%.tsv}.events`. A launch line without it still launches a healthy worker,
+and every check that watches that worker still passes, because the watcher falls back
+to sampling the registry. That is why this check is static. Nothing at runtime fails
+when the variable goes missing. The only runtime sign is one `WARN ASK … no hook
+event` line, the first time a question arrives.
+
+The hosts deliver it differently. cmux types a shell line, so the line puts the
+variable in front of `claude`. `herdr agent start` builds the argv itself and passes
+no environment, so the herdr lines pass it in a `--settings` JSON `env` block, which
+Claude Code applies to its hooks (measured 2026-12-07 with a one-shot `claude -p`
+whose `SessionStart` hook printed the value). There are four lines per host and all
+of them must carry it. Each block must also bind `$LEDGER` itself, because a variable
+that was never bound expands to `.events`, a relative path, in the worker's cwd:
+
+```bash
+H=plugins/agent-toolkit/skills/spawn-agent/hosts
+CM='cmux send .*claude -n \$NAME'
+HD='herdr agent start .*-n "\$NAME"'
+fail=0
+total=$(grep -cE "$CM" "$H/cmux.md")
+with=$(grep -E "$CM" "$H/cmux.md" | grep -cF 'AGENT_TOOLKIT_EVENTS=\"${LEDGER%.tsv}.events\" claude -n')
+echo "cmux.md: total=$total with-events=$with"
+{ [ "$total" -eq 4 ] && [ "$with" -eq "$total" ]; } || { echo "FAIL cmux.md"; fail=1; }
+total=$(grep -cE "$HD" "$H/herdr.md")
+with=$(grep -E "$HD" "$H/herdr.md" | grep -cF -- '--settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}"')
+echo "herdr.md: total=$total with-events=$with"
+{ [ "$total" -eq 4 ] && [ "$with" -eq "$total" ]; } || { echo "FAIL herdr.md"; fail=1; }
+for f in "$H/cmux.md" "$H/herdr.md"; do
+  awk -v c=0 '/^```bash/{b="";inb=1;next} /^```/{if(inb && b ~ /(cmux send|herdr agent start)[^\n]*-n "?\$NAME/ && b !~ /LEDGER="\$\{TMPDIR:-\/tmp\}\/spawn-agent\/\$\{CALLER_SLOT\}\.tsv"/){print "FAIL unbound LEDGER in a launch block of " FILENAME; bad=1} inb=0;next} inb{b=b $c "\n"} END{exit bad}' "$f" || fail=1
+done
+exit $fail
+```
+
+**PASS** is `with-events=4` on both hosts, no `FAIL` line, and exit 0. The check was
+falsified against main at 53a404e (`with-events=0` on both hosts and eight unbound
+blocks, exit 1), and against a tree with one herdr `LEDGER=` line deleted (exactly
+that block named, exit 1).
+
 ## 8. The task, the address, and the reply — *core*
 
 Send the task as a `SendMessage` to the address `python3 "$P" "<NAME>"` printed, with
@@ -2439,7 +2481,7 @@ a live worker cannot be talked into fire as well.
 **11a to 11c run before teardown and use their own worker.** Before, because every line
 they produce comes from the run's watcher and teardown stops it. Their own worker,
 because 11c deliberately kills one, and killing the worker checks 7–10 rest on would
-destroy their evidence. **11d to 11h and 11j need none of it** — all six are synthetic harnesses
+destroy their evidence. **11d to 11j need none of it** — all seven are synthetic harnesses
 against `watch-workers.py`, hermetic through a fake `HOME`, and may be run at any point,
 including after teardown.
 
@@ -3264,6 +3306,65 @@ FAIL for the missing functions and carry on to the CLI cases. Against the first 
 of this fix (9e9bd27) it fails exactly R5b and H7a–c. Against v0.12.4 it fails exactly
 R14 and H9, and passes the R14b and R14c controls. That contrast is the check.
 
+### 11i. A worker that reports its own questions — *synthetic*
+
+The harness sits beside 11g's and is hermetic in the same way. It also runs the hook
+script itself:
+
+```bash
+W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-events.py" "$W"
+```
+
+PASS is **exit 0** and twenty-two `PASS` lines ending in `FAILURES: 0`. It finds
+`worker-event.py` next to the watcher.
+
+What it guards is #40, together with the stale half of #39. Each poll the watcher
+learned about a question by reading the registry, so a wait that opened and closed
+between two reads, or a registry write that arrived late, became a missed `ASK` or a
+stale one. Now each worker launched by a host-file line runs the plugin's hook
+(`lib/worker-event.py`), which writes a `pre` line when its `AskUserQuestion` opens
+and a `post` line when the answer lands, both keyed by `tool_use_id`. The timing was
+measured live on 2026-12-07 against a probe worker: the hook fired about 10 ms before
+each registry write. The ids the hook reports are the ones the transcript records.
+
+- **W1** is the miss: the registry is never read in `waiting`, and the event still
+  produces the `ASK`, with its question. **W3** is a registry that lags. **W4** is the
+  stale wait: a `post` newer than the registry's mark ends that wait before any line is
+  printed. **W6** and **W7** retire a question that never got its `post` (Esc, or a
+  restart): seeing the worker idle retires it, and so does a later `SessionStart`.
+  **W11** is a watcher armed *after* an Esc, which never saw that idle. The registry's
+  busy write, newer than the `pre`, retires the question, so the re-arm prints no
+  ghost `ASK`. **W12** checks that the retirement sticks when an unrelated `waiting`
+  follows. Both came from review of the first version, which failed them.
+  **W13** is the same ghost reached through a re-arm whose first sighting is `attn`
+  (a permission prompt). An `attn` wait is not a question, so any pre older than the
+  attn mark is cut off for that poll. **W14–W16** show why the cut-off lasts one poll
+  and never raises the floor. A real question that shows `attn` mid-dialog is still
+  one `ASK` (W14). A question opened after the attn mark is reported (W15). And when
+  a re-arm first sees a live question as `attn`, the later `ASK` still carries its
+  text from the event (W16). A raised floor fails W16 with a bare `ASK`: the
+  mutation was run.
+  **W10** is a torn line from a hook that was killed mid-write.
+- **W2** and **W5** hold the de-duplication: hook, transcript and registry together
+  still give one `ASK` per question. **W8** is a run that opted in but whose worker's
+  hooks never wrote (the plugin is disabled in its profile, or it was launched with an
+  old line): the registry still reports every question, and one `WARN` says why.
+  **W9** is a run with no events directory at all, and its output is identical to
+  before.
+- **H1–H6** run the hook itself. With the variable unset it writes nothing and prints
+  nothing. It never records the options or the answer, it creates the directory with
+  mode 0700, it ignores every other tool, a session id shaped like a path, and junk
+  input, and it writes nothing through a symlink planted where the directory should
+  be (H6). It exits 0 every time.
+
+**Run against main's watcher at 53a404e, it fails nine of the sixteen W cases**: W1,
+W3, W4, W6, W8, W10, W14, W15 and W16. The other seven pass there too, because they
+are guarantees, not fixes. Against the first version of this change (f8522ff) it
+fails exactly W11, W12, W13, W16 and H6. Against the second (ac94cae) it fails exactly
+W13 and W16: on that version the event `ASK` for W16's question fires during the
+`attn` read and lands ahead of the `ATTN` line. That contrast is the check.
+
 ### 11j. Stream flags, and the watcher's own end — *synthetic*
 
 The harness sits beside 11g's and 11h's and is hermetic the same way. It runs three fake
@@ -3355,7 +3456,7 @@ herdr pane get "<l1>"; echo "exit=$?  (want: pane_not_found, exit=1)"
    three closes measured. On herdr `tab close` returns a bare `{"type":"ok"}` with no
    id to misread, which is a smaller trap but the same discipline.
 
-4. **Delete the ledger file and its `.owner` sidecar**, not just the rows, and the scratch fixtures. The sidecar is the one a teardown misses — it is not the ledger, so it survives a cleanup that looks complete:
+4. **Delete the ledger file, its `.owner` sidecar and its `.events` directory**, not just the rows, and the scratch fixtures. The sidecar is the one a teardown misses — it is not the ledger, so it survives a cleanup that looks complete:
 
 ```bash
 CALLER_SLOT="$CMUX_SURFACE_ID"                  # cmux -- or CALLER_SLOT="${HERDR_PANE_ID//:/-}"
@@ -3364,13 +3465,15 @@ CLPID="<the session pid check 0b printed>"
 [ -n "$CLPID" ] || { echo "FAIL empty CLPID -- this would rm -rf every run's scratch"; exit 1; }
 rm -f "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv" \
       "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.owner"
+rm -rf "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.events"
 rm -rf "${TMPDIR:-/tmp}/spawn-agent-smoke/$CLPID"
 for f in "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv" \
-         "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.owner"; do
+         "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.owner" \
+         "${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.events"; do
   [ -e "$f" ] && echo "  FAIL LEFTOVER $f"
   :
 done
-echo "  (no LEFTOVER line above = both files gone)"
+echo "  (no LEFTOVER line above = all three gone)"
 ```
 
    **Both names, not just the `.tsv`.** The line here used to `ls` the whole directory

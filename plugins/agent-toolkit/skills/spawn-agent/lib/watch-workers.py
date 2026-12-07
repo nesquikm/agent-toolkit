@@ -1311,6 +1311,150 @@ def answer_landed(mark, still, answered_ask, tx_ms, pending=()):
     return tx_ms - mark_ms >= STALE_MARGIN_MS
 
 
+# --------------------------------------------------------------------------
+# Worker-side question events (B11, #40).
+#
+# lib/worker-event.py, run by the plugin's own hooks inside each worker the
+# spawn launched with AGENT_TOOLKIT_EVENTS, appends one line per question event
+# to <ledger minus .tsv>.events/<sessionId>.jsonl: "pre" as the dialog opens
+# (about 10 ms BEFORE the registry's `waiting`), "post" as the answer lands, and
+# "start" on every SessionStart. The registry stays the fallback and the only
+# source for everything else -- ATTN, DONE, GATE, GONE. What the events add is
+# that a question is no longer something a 2 s poll can sample past: an id still
+# open at a poll is reported once, whatever the registry said in between, and an
+# id that was answered ends that wait even while the registry still says
+# `waiting`. (An id opened AND answered between two polls gets no ASK: nobody is
+# being waited on any more. Same as before the events.)
+EVENT_TAIL = 256 * 1024
+# How much later than a "pre" a non-waiting registry write must be to prove the
+# dialog closed. The pre precedes its `waiting` by ~10 ms (measured 2026-12-07);
+# a second covers that race many times over, and a question interrupted within
+# it is still retired by the idle sighting that follows.
+EVENT_SETTLE_S = 1.0
+
+
+def events_dir(ledger):
+    """The run's event directory: the ledger path with .tsv replaced, the same
+    derivation as the .owner sidecar. Never configured separately, so the launch
+    line and the watcher cannot point at two different places."""
+    return os.path.splitext(ledger)[0] + ".events"
+
+
+def read_events(root, sids, cache):
+    """{"pre": {id: (t, hint)}, "post": {id: t}, "start": [t...], "seen": bool}
+    from this worker's event log(s), or None when the run has no event dir.
+
+    `sids` is every session id the worker is known by -- the registry's (which
+    /clear rotates) and the minted one -- and a log under either counts. `cache`
+    maps a path to (mtime_ns, size, parsed) so an unchanged log costs one stat
+    per poll. A line that does not parse is skipped: the file is appended by a
+    hook that can be killed mid-write, and one torn line must not hide the rest.
+    """
+    if not os.path.isdir(root):
+        return None
+    ev = {"pre": {}, "post": {}, "start": [], "seen": False}
+    for sid in {s.lower() for s in sids if s}:
+        path = os.path.join(root, sid + ".jsonl")
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        hit = cache.get(path)
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            lines = hit[2]
+        else:
+            lines = []
+            try:
+                with open(path, "rb") as fh:
+                    if st.st_size > EVENT_TAIL:
+                        fh.seek(st.st_size - EVENT_TAIL)
+                        fh.readline()
+                    raw = fh.read()
+            except OSError:
+                continue
+            for ln in raw.decode("utf-8", "replace").splitlines():
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("t"), (int, float)):
+                    lines.append(r)
+            cache[path] = (st.st_mtime_ns, st.st_size, lines)
+        ev["seen"] = True
+        for r in lines:
+            kind, tid = r.get("ev"), r.get("id")
+            if kind == "start":
+                ev["start"].append(r["t"])
+            elif kind == "pre" and isinstance(tid, str):
+                ev["pre"][tid] = (r["t"], question_hint({"questions": r.get("q")}))
+            elif kind == "post" and isinstance(tid, str):
+                ev["post"][tid] = r["t"]
+    return ev
+
+
+def live_event_asks(ev, floor_t):
+    """{id: (t, hint)} of questions the events say are open right now.
+
+    Open means a "pre" with no "post". An interrupted question never gets its
+    PostToolUse, so two things retire one without it. `floor_t` is the first:
+    the latest moment this watcher has proof no dialog was open -- the worker
+    seen idle, or a registry write of a non-waiting status from after the pre
+    (see event_floor). The second is a SessionStart after it (a resume, /clear
+    or /compact starts the session over).
+    """
+    if not ev:
+        return {}
+    last_start = max(ev["start"], default=0)
+    return {
+        i: v
+        for i, v in ev["pre"].items()
+        if i not in ev["post"] and v[0] > floor_t and v[0] > last_start
+    }
+
+
+def event_floor(state, mark, prev):
+    """Raise a worker's retirement floor from this poll's registry read.
+
+    A registry record in a non-blocked state whose statusUpdatedAt is newer
+    than a pre (plus EVENT_SETTLE_S) means that dialog closed, answered or not.
+    Reading the mark rather than relying on an idle sighting matters to a
+    re-armed watcher, which has seen nothing: without it, a question
+    interrupted by Esc before the re-arm was reported as a fresh ASK every
+    time (#44 review, P1). Kept as a running maximum, so a later unrelated
+    `waiting` cannot bring a retired pre back.
+    """
+    if state in ("ask", "attn") or mark is None:
+        return prev
+    mark_s = mark / 1000.0 if mark > 1e11 else float(mark)
+    return max(prev, mark_s - EVENT_SETTLE_S)
+
+
+def attn_cutoff(state, mark, floor):
+    """The floor for THIS poll only, while the registry says `attn`.
+
+    An attn wait is a dialog that is not a question, so a pre older than the
+    attn mark (minus EVENT_SETTLE_S) is not the dialog on screen; reporting it
+    would be the re-arm ghost again, through a first sighting of `attn` (#44
+    re-check, R1). Not folded into the running floor: whether the registry can
+    read `attn` while a question is genuinely open is unmeasured (step 0 saw a
+    permission_prompt Notification ~6 s into one), so the next `ask` read must
+    still see that question as open.
+    """
+    if state != "attn" or mark is None:
+        return floor
+    mark_s = mark / 1000.0 if mark > 1e11 else float(mark)
+    return max(floor, mark_s - EVENT_SETTLE_S)
+
+
+def event_answered(ev, mark):
+    """Did an answer land after this registry wait was written, with nothing
+    open since? Then the `waiting` being read is the one that answer ended."""
+    if not ev or mark is None or not ev["post"]:
+        return False
+    mark_s = mark / 1000.0 if mark > 1e11 else float(mark)
+    return max(ev["post"].values()) > mark_s
+
+
 def age_text(seconds):
     s = max(0, int(seconds))
     if s < 60:
@@ -1471,12 +1615,20 @@ def main():
         return f"{len(seen_ever)} worker(s) seen"
 
     def on_term(signum, frame):
+        # os.write, not print: a SIGTERM that lands while the main thread is
+        # inside print would make this a reentrant buffered write, which raises
+        # and loses the line. Flush what is buffered first, best effort, so the
+        # EXPIRE line still comes last.
         try:
-            print(
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            line = (
                 f"EXPIRE watcher killed after {age_text(time.monotonic() - armed)}, "
-                f"{watched_text()}; re-arm",
-                flush=True,
+                f"{watched_text()}; re-arm\n"
             )
+            os.write(sys.stdout.fileno(), line.encode("utf-8", "replace"))
         finally:
             os._exit(0)
 
@@ -1499,6 +1651,14 @@ def main():
     # Kept through GONE on purpose: a session resumed under the same name
     # continues the same transcript, orphan and all, and ids never repeat.
     dead_asks = {}
+    # Worker-side events (see read_events). `ev_said` holds the question ids
+    # each worker already has an ASK for, from either source, so the registry's
+    # later `waiting` for the same call is silent. `ev_idle` is each worker's
+    # retirement floor (wall time): the last idle sighting, or a non-waiting
+    # registry write newer than a pre (event_floor). A pre older than it is dead.
+    ev_root = events_dir(ledger)
+    ev_cache, ev_said, ev_idle = {}, {}, {}
+    warned_hookless = False
     misses = {}
     paths = {}  # registry file -> its name, so a torn read is still attributable
     # A watcher that matches nothing *would* print nothing forever, which is
@@ -1569,14 +1729,32 @@ def main():
                 dead.update(open_question(sources.get(name), dead)[2])
             if state == "idle":
                 reminders.pop(name, None)  # idle ends every wait
+                ev_idle[name] = time.time()
+            ev_idle[name] = event_floor(state, mark, ev_idle.get(name, 0.0))
+            src = sources.get(name) or (None, None, None)
+            ev = read_events(ev_root, (src[2], names.get(name, ("",))[0]), ev_cache)
+            ev_open = live_event_asks(ev, attn_cutoff(state, mark, ev_idle.get(name, 0.0)))
+            said = ev_said.setdefault(name, set())
+            fresh_ids = [i for i in sorted(ev_open, key=lambda i: ev_open[i][0]) if i not in said]
+            if fresh_ids and state != "idle":
+                # A question the hooks saw open that has no ASK yet: report it
+                # now, whatever the registry says this poll. That is the line a
+                # poll could sample past (#40). One per id, never again.
+                said.update(fresh_ids)
+                h = ev_open[fresh_ids[0]][1]
+                emit(f"ASK  {name}", f' -- "{h}"' if h else "")
             qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
                 qid, asked, still, hint, pending, answered_ask, tx_ms = open_question(
                     sources.get(name), dead_asks.get(name, ())
                 )
-                if answer_landed(mark, still, answered_ask, tx_ms, pending):
+                if answer_landed(mark, still, answered_ask, tx_ms, pending) or (
+                    not ev_open and not still and not pending and event_answered(ev, mark)
+                ):
                     # The transcript moved on past an answered question; see
-                    # STALE_MARGIN_MS. No ASK, no STILL ASK, no clock.
+                    # STALE_MARGIN_MS. Or the hooks saw the answer land after
+                    # this wait was written, with nothing open since. No ASK, no
+                    # STILL ASK, no clock.
                     state = "busy"
                     reminders.pop(name, None)
             elif state == "attn" and kinds.get(name) == "permission prompt":
@@ -1601,6 +1779,8 @@ def main():
                 # a wait whose ASK was lost, filtered, or printed into a Monitor
                 # that has since died is listed here all the same.
                 r = reminders.get(name)
+                if r and r.get("state") != state:
+                    r = None  # a clock left by the other kind of wait
                 started = r["start"] if r else tick - wait_age(mark)
                 emit(f"SWEEP {name} {state} {age_text(tick - started)}", suffix)
             if was == state:
@@ -1631,7 +1811,27 @@ def main():
             # A worker already blocked when first seen still needs a human, so
             # report it. A worker merely busy or idle at that point does not.
             if state == "ask":
-                emit(f"ASK  {name}", suffix)
+                if qid is not None and qid in said or qid is None and ev_open and set(ev_open) <= said:
+                    pass  # the events already reported this call; bookkeeping only
+                else:
+                    emit(f"ASK  {name}", suffix)
+                    if qid is not None:
+                        said.add(qid)
+                    if (
+                        ev is not None
+                        and not warned_hookless
+                        and (qid is None and not ev["seen"] or qid is not None and qid not in ev["pre"])
+                    ):
+                        # The run opted into events (its directory exists) and
+                        # this question reached us from the registry alone. Said
+                        # once: the fallback is working, but every ASK for this
+                        # worker is back to poll-sampled.
+                        warned_hookless = True
+                        out(
+                            f"WARN ASK {name} came from the registry with no hook "
+                            f"event -- worker hooks inactive (plugin disabled, or launched "
+                            f"without AGENT_TOOLKIT_EVENTS); questions are poll-sampled"
+                        )
             elif state == "attn":
                 emit(f"ATTN {name}", suffix)
             elif state == "idle" and was == "busy":
