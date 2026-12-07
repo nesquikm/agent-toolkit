@@ -646,6 +646,21 @@ def _label_keys(label):
 
 
 _WEAK = re.compile(r"(?i)token|auth|session")
+# `pass` is weak ONLY as the bare prose word (#38, seen live in v0.12.4): `Cases
+# pass: app-version-gate 11/11` lost the module name, because "pass" written as
+# a word followed by `: ` is a verb far more often than a password label. Its
+# value must then look SECRET-shaped (see _secret_shaped), which is stricter than
+# `_credential_like`: a hyphenated identifier is ordinary text.
+#
+# Anything else carrying `pass` stays strong and always redacts, as in v0.12.4:
+# an identifier label (`db_pass:`, `DB_PASS:`, `MYSQL_PASS:`, `pass_word:`), a
+# label written without the space (`pass:letmein`) or with one before the colon
+# (`pass : x`), ALL CAPS (`PASS: x`, which in env and config style is a label,
+# not a word), a quoted label, an assignment (`pass=`), and `password`, `passwd`
+# and `passphrase` in every form. The first version of this fix weakened the
+# keyword wherever it was found and leaked every identifier shape above (review
+# of #41, 2026-12-07).
+_BARE_PASS = re.compile(r"[Pp]ass:[ \t]+")
 SECRET_KV = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"([A-Za-z0-9_-]*?" + _KEY + r"(?:[A-Za-z0-9_]|\s+key\b)*[\"']?\s*([:=])\s*)"
@@ -661,14 +676,29 @@ def _credential_like(v):
     return len(v) >= 8 and bool(re.search(r"[0-9]|[^A-Za-z]", v))
 
 
+def _secret_shaped(v):
+    """A prose value after a bare `pass:` that should still be redacted: one that
+    carries a digit or a symbol beyond word joiners. `hunter2x9`, `p@ss!word`
+    redact; `app-version-gate`, `yes`, `11/11` read as the sentence they are --
+    the last two by their length, which the password floor below rules out."""
+    v = v.rstrip(".?!)]'\"")
+    # Four or more digits is a PIN, however short: `pass: 1234` must not leak,
+    # while `All pass: 42 tests` keeps its count.
+    if re.fullmatch(r"[0-9]{4,}", v):
+        return True
+    return len(v) >= 6 and bool(re.search(r"[0-9]|[^A-Za-z_-]", v))
+
+
 def _kv(m):
     label, sep, value = m.group(1), m.group(2), m.group(3)
     keys = _label_keys(label)
     if not keys:
         return m.group(0)  # `bypass:` -- the keyword is inside another word
-    weak_only = all(_WEAK.match(k) for k in keys)
+    bare_pass = bool(_BARE_PASS.fullmatch(label))
+    weak_only = bare_pass or all(_WEAK.match(k) for k in keys)
     if weak_only and sep == ":" and value[:1] not in "\"'":
-        if not re.match(r"(?i)(?:bearer|basic|token)\s", value) and not _credential_like(value):
+        shaped = _secret_shaped if bare_pass else _credential_like
+        if not re.match(r"(?i)(?:bearer|basic|token)\s", value) and not shaped(value):
             return m.group(0)
     # Sentence punctuation the value swallowed goes back, so the hint still reads
     # as the question it was. A quoted value keeps its own closing quote inside.
@@ -881,7 +911,11 @@ def status_mark(rec):
 def open_questions(records, dead=frozenset()):
     """(id of the oldest unanswered AskUserQuestion, every AskUserQuestion id this
     turn in the order asked, every one of them still unanswered, the oldest's
-    question_hint or None, the NAMES of every other tool call still unanswered).
+    question_hint or None, the NAMES of every other tool call still unanswered,
+    whether any AskUserQuestion this turn already has its answer).
+
+    The last field is what lets main() refuse a registry `input needed` that the
+    transcript has already moved past; see STALE_MARGIN_MS.
 
     The last two are what an ASK or ATTN line may say about the wait; see
     question_hint and tool_hint for what each is allowed to carry.
@@ -954,10 +988,33 @@ def open_questions(records, dead=frozenset()):
         n for i, n in called.items() if i in pending and n != "AskUserQuestion"
     )
     oldest = still[0] if still else None
-    return oldest, tuple(asked), still, hints.get(oldest), tools
+    answered_ask = any(q in answered for q in asked)
+    return oldest, tuple(asked), still, hints.get(oldest), tools, answered_ask
 
 
-NO_EVIDENCE = (None, (), (), None, ())
+# open_question() adds one field to open_questions(): the transcript's mtime in
+# epoch milliseconds, or None.
+NO_EVIDENCE = (None, (), (), None, (), False, None)
+
+# --- a wait the transcript has already answered (#39) ------------------------
+#
+# The registry's `input needed` is a claim about the moment it was written, and
+# the transcript is the record of what happened since. When the transcript was
+# written to well AFTER the registry's wait began, holds no unanswered
+# AskUserQuestion, and holds one that was answered this turn, then the question
+# that wait was about has its answer and the worker has moved on: an ASK or a
+# STILL ASK for it would put an answered question in front of a supervisor.
+# Such a worker is counted as working, and its reminder clock is dropped.
+#
+# Positive evidence only, as everywhere else here. The margin is what keeps the
+# opposite race safe: a NEW question's `tool_use` reaches the transcript 12 ms to
+# 36 ms BEFORE the registry's `waiting` (39 of 39, 2026-11-30), and it is open,
+# so it can never satisfy "nothing unanswered". The case the margin covers is a
+# poll landing in the gap where the registry is ahead of the file: nothing is
+# written to the transcript in that gap, so its mtime is not 2 s past the mark.
+# A record with no `statusUpdatedAt`, or a transcript that cannot be read, is
+# no evidence and changes nothing.
+STALE_MARGIN_MS = 2000
 
 # transcript path -> ((size, mtime_ns, dead ids), open_questions result). One
 # entry per worker ever read, so it stays as small as the run.
@@ -989,7 +1046,7 @@ def open_question(source, dead=frozenset()):
         if hit and hit[0] == key:
             return hit[1]
         records, _ = tail_records(path, TAIL_BYTES[0])
-        found = open_questions(records, dead)
+        found = open_questions(records, dead) + (st.st_mtime_ns / 1e6,)
         _OPEN_CACHE[path] = (key, found)
         return found
     except Exception:
@@ -1197,6 +1254,26 @@ def same_question(waits, name, qid, asked):
     return False
 
 
+def answer_landed(mark, still, answered_ask, tx_ms, pending=()):
+    """Is this `input needed` wait one the transcript shows already answered?
+
+    `pending` is every other tool call still without a result. Any one of them
+    blocks the verdict: every `input needed` measured so far is an
+    AskUserQuestion, but a future dialog registering the same way (an MCP
+    elicitation, say) would sit on a call of its own, and a mid-wait transcript
+    write must not be able to hide it behind an earlier answered question.
+    """
+    if mark is None or tx_ms is None or still or pending or not answered_ask:
+        return False
+    mark_ms = mark if mark > 1e11 else mark * 1000.0
+    # The same plausibility rule wait_age applies: a mark in the future or more
+    # than a week old is a skewed clock or a foreign unit, not a fact, and a
+    # comparison against it would suppress a real question.
+    if not 0 <= time.time() * 1000.0 - mark_ms <= 7 * 86400 * 1000.0:
+        return False
+    return tx_ms - mark_ms >= STALE_MARGIN_MS
+
+
 def age_text(seconds):
     s = max(0, int(seconds))
     if s < 60:
@@ -1371,9 +1448,14 @@ def main():
                 reminders.pop(name, None)  # idle ends every wait
             qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
-                qid, asked, _, hint, _ = open_question(
+                qid, asked, still, hint, pending, answered_ask, tx_ms = open_question(
                     sources.get(name), dead_asks.get(name, ())
                 )
+                if answer_landed(mark, still, answered_ask, tx_ms, pending):
+                    # The transcript moved on past an answered question; see
+                    # STALE_MARGIN_MS. No ASK, no STILL ASK, no clock.
+                    state = "busy"
+                    reminders.pop(name, None)
             elif state == "attn" and kinds.get(name) == "permission prompt":
                 tools = open_question(sources.get(name), dead_asks.get(name, ()))[4]
             # What the line may say about the wait, beyond its name. ASK: the
