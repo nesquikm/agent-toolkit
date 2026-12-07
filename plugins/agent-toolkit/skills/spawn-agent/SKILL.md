@@ -2453,6 +2453,48 @@ the `claude` process that armed it is gone — check with
 watcher looks identical in `pgrep` and killing it silences a run that is still going,
 which is the one failure this whole section exists to prevent.
 
+## The same steps, scripted — `lib/atk.py`
+
+Everything above can be run by hand, and that stays the reference. For a run that
+spawns many workers, the plugin also ships the same steps as one CLI. It detects the
+host with the section 0 table and runs the commands the host file documents:
+
+```bash
+A="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/atk.py"
+python3 "$A" spawn  <name> <repo> [--root DIR] [--config-dir DIR] [--permission-mode manual] [--remote-control]
+python3 "$A" ready  <name>                        # waits for registration, pins the pid
+python3 "$A" answer <name> --question RE --row RE # checks the screen, then presses enter
+python3 "$A" key    <name> <key>                  # one key, then the screen tail
+python3 "$A" close  <name> [--busy-ok]
+```
+
+- **spawn** runs the setup block's checks (format, sidecar, another run's claim) and
+  the collision check, writes the row before the launch, and types the host file's
+  launch line, including the events directory. `--dry-run` runs every check and
+  prints the launch without placing or writing anything.
+- **Two guards, both opt-in.** `--root DIR` refuses a repo whose real path is
+  outside DIR. `--config-dir DIR` launches the worker under that profile, and is
+  refused unless the profile is one the registry lookups sweep (`~/.claude`,
+  `~/.claude-*`, or `CLAUDE_CONFIG_DIR`), since nothing could find the worker
+  otherwise. On herdr, `--config-dir` is refused for now (#43): `herdr agent start`
+  passes no environment.
+- **ready** stops at once on an `owned.py` refusal (exit 2 or higher) rather than
+  waiting it out, and exits 3 when the worker never registers.
+- **key** and **answer** run the occupant check first, every time, and refuse the
+  caller's own slot.
+- **close** refuses a worker that is not `idle` unless `--busy-ok` is passed. A
+  worker with a background shell reads `shell`, not `idle`. Just before the close,
+  it walks the worker's live process tree and records each pid with its start time.
+  Afterwards it signals only those still alive with the same start time, so a pid
+  the system has since reused is never hit. Processes that escaped the tree, that
+  is same-uid processes reparented to pid 1 that started after the worker, are
+  printed as `ORPHAN? <pid> <start> <command>` for a human to judge, and never
+  signalled. close cannot prove they were the worker's, and the fix for orphans
+  belongs where they are made. close prunes the row and leaves the ledger, sidecar
+  and events directory for "Finish the run".
+
+Exit codes: 0 ok, 1 refused or stopped, 2 usage, 3 `ready` timed out.
+
 ## Rules
 
 - **"Spawn" means a visible session, not a subagent.** Once the user has used that

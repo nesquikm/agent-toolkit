@@ -3405,6 +3405,53 @@ case fails except the X4b control** (8 of 16), because that watcher rejects each
 flag as a usage error. The C cases pass there for the same reason, so they guard the
 parser, not the feature. That contrast is the check.
 
+## 13. The scripted CLI — `atk.py` — *synthetic, and one live run*
+
+```bash
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
+```
+
+PASS is **exit 0** and twenty-nine `PASS` lines ending in `FAILURES: 0`. Run it from
+inside a Claude Code session, because the ledger cases need `me.py` to name the
+caller. Nothing is placed and no worker starts.
+
+- **G1–G12, the guards.** `spawn --dry-run` runs under a fake caller slot and a
+  scratch `TMPDIR`. The cases cover:
+  - a bad name, a non-repo, and a path that would break the typed line's quoting;
+  - `--root` with a repo outside it, a symlink escaping it, and a root reached
+    through a link;
+  - `--config-dir` that is missing, unswept, or swept through `CLAUDE_CONFIG_DIR`;
+  - herdr with `--config-dir`;
+  - no host, and a bad subcommand.
+- **L1–L4, the setup block's ledger checks:** a foreign format, rows with no
+  sidecar, another run's claim over rows, and another run's claim over an empty
+  ledger. L4 is allowed and leaves the files unchanged.
+- **D, the launch.** For both hosts and all four variants, the dry-run launch must
+  equal the launch line read out of `cmux.md` / `herdr.md` themselves, with the
+  variables substituted. The CLI cannot drift from the documented line without
+  this failing.
+- **B1–B5, close's B15 logic,** on a real tree of sleepers: a parent, two children,
+  and a double-forked grandchild that ends up under pid 1. The walk finds the
+  parent and both children, and not the escaped grandchild. Every walked process is
+  signalled and gone. A live pid recorded with the wrong start time is skipped and
+  survives, and so do pid 1 and the harness itself. The grandchild is listed as
+  `ORPHAN?` and is still alive afterwards.
+
+Mutation: with the start-time comparison removed from `reap`, B2 and B3 fail. The
+decoy is killed and reported as part of the tree.
+
+**The live half** follows `spawn-agent`'s rules for a minted worker:
+- `spawn` and `ready`, then a task that starts a background `sleep` and asks one
+  question.
+- `answer` the question, and run `key escape`.
+- `close` must refuse while the registry reads `shell`, which is the background
+  shell. Then `close --busy-ok` must report the proven descendants it signalled.
+- Afterwards, no process carries the minted id, and the `sleep` is gone.
+
+Measured on cmux on 2026-12-07: `signalled 2 proven descendant(s)`, no `ORPHAN?`
+lines, and the surface was gone. On this CLI the background shell stayed in
+claude's tree (its ppid was claude). herdr is synthetic only (#43).
+
 ## 12. Teardown, and proof that nothing leaked
 
 **Stopping the watcher first is deliberate, and it costs you the `GONE` lines.** Closing

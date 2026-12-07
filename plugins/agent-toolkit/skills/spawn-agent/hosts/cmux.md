@@ -7,6 +7,9 @@ is not repeated here.
 
 **One command per `Bash` call here too.** The blocks below are grouped for reading.
 
+**Scripted:** `lib/atk.py` runs this file's placement, launch, key, screen and close
+through `hosts/cmux_backend.py`. See "The same steps, scripted" in `SKILL.md`.
+
 ## 1. Bind the caller's slot
 
 A **pane** is a split; a **surface** is a tab inside a pane. The slot is the
