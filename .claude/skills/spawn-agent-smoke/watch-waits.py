@@ -59,7 +59,9 @@ class Rig:
         self.w.terminate()
         out = self.w.stdout.read()
         shutil.rmtree(self.d, ignore_errors=True)
-        return [l for l in out.splitlines() if l.strip()]
+        # The EXPIRE a terminated watcher prints (11j checks it) is about the
+        # watcher, not the worker this case is about.
+        return [l for l in out.splitlines() if l.strip() and not l.startswith("EXPIRE ")]
 
 
 def use(qid, q):

@@ -2,6 +2,7 @@
 """Watch this run's workers in Claude Code's peer registry.
 
 Usage: watch-workers.py <ledger.tsv> [poll_seconds] [--remind S] [--remind-max S]
+                         [--exclude NAME]... [--sweep S] [--only-blocking] [--for S]
 
 The ledger's first column is a worker's session name (`claude -n <name>`). It is
 re-read every poll, so workers spawned after the watcher is armed are picked up
@@ -56,6 +57,21 @@ blocked worker, one per new wait even when the state string has not changed:
                 ledger that matches nothing, so it will never report anything —
                 or its gate predicate raised and every GATE is degrading to a
                 bare DONE until it is fixed.
+  SWEEP <name> <ask|attn> <age>   with --sweep S: every S seconds, one line per
+                worker blocked RIGHT NOW, whatever the transitions said. The
+                safety net that does not depend on having seen a change: it
+                lists every open wait the registry shows, with the same suffix
+                an ASK or ATTN would carry.
+  EXPIRE <text> the watcher's own end, so it never stops silently: with --for S
+                it exits after S seconds, and a SIGTERM (a Monitor timing out)
+                prints one too before it dies. Re-arm on it.
+
+Flags that shape the stream rather than the watch:
+  --exclude NAME   ignore this ledger row (repeatable, or a comma list): no
+                   lines, and it does not count toward a deafness WARN.
+  --only-blocking  print only what a human may need to act on: ASK, ATTN,
+                   STILL, GATE, SWEEP, WARN and EXPIRE. DONE, CLEAR and GONE
+                   are dropped.
 """
 
 import glob
@@ -76,8 +92,22 @@ import time
 
 USAGE = (
     "usage: watch-workers.py <ledger.tsv> [poll_seconds] "
-    "[--remind SECONDS] [--remind-max SECONDS]"
+    "[--remind SECONDS] [--remind-max SECONDS] [--exclude NAME]... "
+    "[--sweep SECONDS] [--only-blocking] [--for SECONDS]"
 )
+
+# What --only-blocking keeps out. A prefix list rather than a keep list, so a
+# line kind added later is printed by default -- silence is the failure this
+# file keeps paying for, and a new kind dropped unseen would be more of it.
+NON_BLOCKING = ("DONE ", "CLEAR ", "GONE ")
+_ONLY_BLOCKING = False
+
+
+def out(line):
+    """Every line goes through here, so --only-blocking has one place to act."""
+    if _ONLY_BLOCKING and line.startswith(NON_BLOCKING):
+        return
+    print(line, flush=True)
 
 # --- a wait nobody answered ----------------------------------------------------
 #
@@ -849,10 +879,9 @@ def gate_excerpt(source):
                 global _PREDICATE_WARNED
                 if not _PREDICATE_WARNED:
                     _PREDICATE_WARNED = True
-                    print(
+                    out(
                         f"WARN gate predicate raised, GATE degrades to DONE "
-                        f"until fixed: {exc!r}",
-                        flush=True,
+                        f"until fixed: {exc!r}"
                     )
                 return None
         if whole:
@@ -1301,28 +1330,46 @@ def wait_age(mark):
 
 
 def parse_args(argv):
-    """(ledger, poll, remind, remind_max), or exit with USAGE.
+    """The parsed command line as a dict, or exit with USAGE.
 
     The two positionals keep their old meaning and position, so every armed
-    Monitor command stays valid. Flags may sit anywhere after the script name.
+    Monitor command stays valid. Flags may sit anywhere after the script name,
+    in either `--flag value` or `--flag=value` spelling. Keys: ledger, poll,
+    remind, remind_max, exclude (a set of names), sweep (0 = off),
+    only_blocking (bool), expire (seconds, 0 = never).
     """
-    pos, opts = [], {"--remind": REMIND, "--remind-max": REMIND_MAX}
+    pos = []
+    opts = {"--remind": REMIND, "--remind-max": REMIND_MAX, "--sweep": 0.0, "--for": 0.0}
+    exclude = set()
+    only_blocking = False
     i = 0
     while i < len(argv):
         a = argv[i]
         if a.startswith("--"):
             key, eq, val = a.partition("=")
-            if key not in opts:
+            if key == "--only-blocking":
+                if eq:
+                    sys.exit(USAGE)  # a switch takes no value
+                only_blocking = True
+                i += 1
+                continue
+            if key not in opts and key != "--exclude":
                 sys.exit(USAGE)
             if not eq:
                 i += 1
                 if i >= len(argv):
                     sys.exit(USAGE)
                 val = argv[i]
-            try:
-                opts[key] = float(val)
-            except ValueError:
-                sys.exit(USAGE)
+            if key == "--exclude":
+                names = [n.strip() for n in val.split(",") if n.strip()]
+                if not names:
+                    sys.exit(USAGE)
+                exclude.update(names)
+            else:
+                try:
+                    opts[key] = float(val)
+                except ValueError:
+                    sys.exit(USAGE)
         else:
             pos.append(a)
         i += 1
@@ -1345,7 +1392,16 @@ def parse_args(argv):
     # 0 is the one way to turn reminders off, and it has to be said explicitly.
     if not 0 <= remind < 86400 or not 0 < remind_max < 7 * 86400:
         sys.exit(USAGE)
-    return pos[0], poll, remind, max(remind, remind_max)
+    # 0 means off for both, and they are bounded like everything else: a sweep
+    # or an expiry that cannot be reached is a typo, not a choice.
+    sweep, expire = opts["--sweep"], opts["--for"]
+    if not 0 <= sweep < 86400 or not 0 <= expire < 7 * 86400:
+        sys.exit(USAGE)
+    return {
+        "ledger": pos[0], "poll": poll, "remind": remind,
+        "remind_max": max(remind, remind_max), "exclude": exclude,
+        "sweep": sweep, "only_blocking": only_blocking, "expire": expire,
+    }
 
 
 def emit(line, suffix):
@@ -1353,9 +1409,9 @@ def emit(line, suffix):
     printed, the line alone. The same net GATE has: a hint may add to a line,
     never cost one."""
     try:
-        print(line + suffix, flush=True)
+        out(line + suffix)
     except Exception:
-        print(line, flush=True)
+        out(line)
 
 
 def main():
@@ -1380,7 +1436,39 @@ def main():
     except (AttributeError, OSError):
         pass  # a stdout that is not a reconfigurable text stream
 
-    ledger, poll, remind, remind_max = parse_args(sys.argv[1:])
+    args = parse_args(sys.argv[1:])
+    ledger, poll = args["ledger"], args["poll"]
+    remind, remind_max = args["remind"], args["remind_max"]
+    exclude, sweep, expire = args["exclude"], args["sweep"], args["expire"]
+    global _ONLY_BLOCKING
+    _ONLY_BLOCKING = args["only_blocking"]
+
+    # --- the watcher's own end ------------------------------------------------
+    # Measured 2026-12-05 (#40): a Monitor ran this for its full 30 minutes and
+    # its output file held only `[killed]` -- nothing said the watch had ended,
+    # so a question raised after it went unseen until a manual sweep. A Monitor
+    # kills with SIGTERM, so say so on the way out; and --for lets the watcher
+    # end itself first, a little under the Monitor's own timeout, where the line
+    # is certain to be read. Either way the last line is an EXPIRE, never
+    # silence. Not filtered by --only-blocking: re-arming IS the action.
+    armed = time.monotonic()
+
+    def watched_text():
+        return f"{len(seen_ever)} worker(s) seen"
+
+    def on_term(signum, frame):
+        try:
+            print(
+                f"EXPIRE watcher killed after {age_text(time.monotonic() - armed)}, "
+                f"{watched_text()}; re-arm",
+                flush=True,
+            )
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    seen_ever = set()
+    next_sweep = time.monotonic() + sweep if sweep else None
 
     seen = {}
     # name -> the reminder clock of the wait its last ASK/ATTN reported:
@@ -1410,7 +1498,20 @@ def main():
     deaf_since = time.monotonic()
 
     while True:
+        if expire and time.monotonic() - armed >= expire:
+            print(
+                f"EXPIRE watcher stopped after {age_text(time.monotonic() - armed)} "
+                f"(--for), {watched_text()}; re-arm",
+                flush=True,
+            )
+            return
         names = wanted(ledger)
+        if names and exclude:
+            # Dropped before anything reads them, so an excluded row is exactly a
+            # row that is not in the ledger: no lines, no state, and no credit
+            # toward "something matched" -- a watcher whose every row is excluded
+            # is deaf, and says so like any other.
+            names = {n: v for n, v in names.items() if n not in exclude}
         if names:
             now, torn, paths, notes, sources, marks, kinds = snapshot(names, paths)
         else:
@@ -1420,19 +1521,22 @@ def main():
             deaf_since = None
         elif deaf_since is not None and time.monotonic() - deaf_since >= WARN_AFTER:
             if names is None:
-                print(f"WARN ledger unreadable, watching nothing: {ledger}", flush=True)
+                out(f"WARN ledger unreadable, watching nothing: {ledger}")
             elif not names:
                 # Zero rows is its own case: "none match" reads as a mismatch,
                 # and there is nothing here to mismatch.
-                print(f"WARN ledger is empty, watching nothing: {ledger}", flush=True)
+                out(f"WARN ledger is empty, watching nothing: {ledger}")
             else:
-                print(
+                out(
                     f"WARN ledger has {len(names)} row(s), none match a live "
-                    f"session name: {ledger}",
-                    flush=True,
+                    f"session name: {ledger}"
                 )
             deaf_since = None
 
+        seen_ever.update(now)
+        sweep_due = next_sweep is not None and time.monotonic() >= next_sweep
+        if sweep_due:
+            next_sweep = time.monotonic() + sweep
         for name, state in now.items():
             misses.pop(name, None)
             was = seen.get(name)
@@ -1473,6 +1577,13 @@ def main():
             else:
                 suffix = ""
             tick = time.monotonic()
+            if sweep_due and state in ("ask", "attn"):
+                # Read off this poll's registry, not off the transition history:
+                # a wait whose ASK was lost, filtered, or printed into a Monitor
+                # that has since died is listed here all the same.
+                r = reminders.get(name)
+                started = r["start"] if r else tick - wait_age(mark)
+                emit(f"SWEEP {name} {state} {age_text(tick - started)}", suffix)
             if was == state:
                 blocked = state in ("ask", "attn")
                 if not blocked:
@@ -1523,11 +1634,11 @@ def main():
                     # is enforced on this line: whatever stops the excerpt from
                     # reaching stdout, the transition is still reported.
                     try:
-                        print(f'GATE {name} -- "{gate}"', flush=True)
+                        out(f'GATE {name} -- "{gate}"')
                     except Exception:
-                        print(f"DONE {name}", flush=True)
+                        out(f"DONE {name}")
                 else:
-                    print(f"DONE {name}", flush=True)
+                    out(f"DONE {name}")
             elif state == "idle" and was in ("ask", "attn"):
                 # Unblocked with no working state in between, so no turn ran.
                 # A terminal UI overlay opening and closing over an already-idle
@@ -1536,7 +1647,7 @@ def main():
                 # completion for a worker that did nothing, which is worse than
                 # saying less: DONE is the one line it is told to trust as an
                 # ending. Observed 2026-08-09 as a spurious ATTN->DONE pair.
-                print(f"CLEAR {name}", flush=True)
+                out(f"CLEAR {name}")
             if state in ("ask", "attn"):
                 # Every path that reaches here in a blocked state has just
                 # printed its ASK or ATTN, so this is what that line covered.
@@ -1584,7 +1695,7 @@ def main():
             misses[name] = misses.get(name, 0) + 1
             if misses[name] < 2:
                 continue
-            print(f"GONE {name}", flush=True)
+            out(f"GONE {name}")
             del seen[name]
             waits.pop(name, None)
             reminders.pop(name, None)
