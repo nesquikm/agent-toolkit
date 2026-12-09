@@ -1216,7 +1216,7 @@ catch a lost `ASK`.
 ```bash
 python3 -u "${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/watch-workers.py" \
     "${TMPDIR:-/tmp}/spawn-agent/<CALLER_SLOT>.tsv" \
-    --only-blocking --sweep 600 --for 1740
+    --only-blocking --sweep 600 --for 1740 --stamp
 ```
 
 To leave out a worker you have parked on purpose, add `--exclude <name>` to that line
@@ -1232,6 +1232,14 @@ To leave out a worker you have parked on purpose, add `--exclude <name>` to that
   watcher killed …`, but a kill that takes down a whole pipeline can lose that line. So
   keep `--for` under the timeout. **Re-arm on every `EXPIRE`**, and run the ledger
   recovery below.
+- `--stamp` adds the watcher's clock to `ASK` and `STILL ASK`:
+  `ASK  <name> @14:29:05 -- "<q>"`, `STILL ASK  <name> 2m @14:31:05 -- "<q>"`. On a
+  loaded machine a line can reach you minutes after the watcher printed it. #39 saw
+  2 min, with an idle receiver and load above 10. A line whose stamp is well behind
+  your clock may describe a question that has since been answered, so check
+  `owned.py … status` before acting on it. Without the flag the lines are exactly as
+  before, and with it the name, the age and the quoted question sit in the same
+  places, so a reader that splits on spaces or matches ` -- "(.*)"$` still works.
 - `--exclude` is for a worker that is deliberately parked on a question for the owner.
   Remove it once the worker is unparked. Never filter `STILL`: a reminder is the second
   chance at a question whose first line was lost.

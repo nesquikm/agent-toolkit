@@ -3302,6 +3302,14 @@ the question sat until a human found it. Three groups:
   `waitingFor` is never an `ASK` or a `STILL ASK`. It never was: the replay of the live
   transcript showed the worker as `busy` while its background agent ran, not
   `waiting`.
+- **S, `--stamp` (#39).** With the flag, `ASK` and `STILL ASK` carry ` @HH:MM:SS`
+  between the fixed fields and the ` -- "<q>"` hint (S1), and the stamp is the local
+  wall clock of the line, within 5 s (S1b). S2 is the compatibility promise: on stamped
+  lines, the whitespace fields still give the name and the age, ` -- "(.*)"$` still
+  gives the question, and the prefixes still read `ASK` / `STILL ASK`. S3 is the
+  control: without the flag the lines are exactly the old ones, and it passes on
+  v0.13.0. S4: `ATTN`, `STILL ATTN` and `CLEAR` never get a stamp. Against v0.13.0's
+  watcher, S1, S1b, S2 and S4 fail.
 - **C, CLI.** The old `<ledger> [poll]` form runs unchanged, the flags parse in either
   spelling and in any position, and every bad value is a usage line with exit 1, never
   a traceback in the notification stream.

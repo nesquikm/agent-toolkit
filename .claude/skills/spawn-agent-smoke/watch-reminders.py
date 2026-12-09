@@ -374,6 +374,44 @@ got = r.finish()
 check("R14c empty waitingFor -> no ASK, no STILL ASK", bool(got) and not
       [g for g in got if g.startswith("ASK") or g.startswith("STILL ASK")], got)
 
+# S. --stamp (#39): ASK and STILL ASK carry the watcher's wall clock, so a line that
+#    reached its reader late says how late. Opt-in, so a watcher armed without it
+#    prints exactly what it printed before. The stamp sits after the fixed fields
+#    and before the ` -- "<q>"` hint, so a reader that splits on whitespace for the
+#    name and the age, or takes the hint with ` -- "(.*)"$`, reads the same values.
+STAMP = r" @\d\d:\d\d:\d\d"
+
+
+def stamped_run(args):
+    r = Rig(args=args)
+    r.reg("busy", mark=ms_now()); hold(0.6)
+    r.tx_line(prompt("go")); r.tx_line(ask_use("s1", "Stamp me?"))
+    r.reg("waiting", "input needed", ms_now()); hold(1.6)
+    t = time.time()
+    return r.finish(), t
+
+
+got, t = stamped_run(("--remind", "1", "--remind-max", "2", "--stamp"))
+match("S1 --stamp: ASK and STILL ASK carry @HH:MM:SS before the hint", got,
+      [ASK + STAMP + SQ("Stamp me?"), r"STILL ASK  %s \d+[smh](?:\d\dm)?%s%s" % (N, STAMP, SQ("Stamp me?"))])
+stamps = [re.search(r" @(\d\d:\d\d:\d\d) ", g) for g in got]
+near = all(m and abs((time.mktime(time.strptime(time.strftime("%Y-%m-%d ", time.localtime(t)) + m.group(1),
+                                                "%Y-%m-%d %H:%M:%S")) - t)) < 5 for m in stamps)
+check("S1b the stamp is the local wall clock of the line (within 5 s)", bool(stamps) and near, got)
+check("S2 an old reader still gets name, age and hint from stamped lines",
+      len(got) == 2 and got[0].split()[0] == "ASK" and got[0].split()[1] == NAME
+      and got[1].split()[:3] == ["STILL", "ASK", NAME] and re.fullmatch(r"\d+[smh](?:\d\dm)?", got[1].split()[3])
+      and all(re.search(r' -- "(.*)"$', g).group(1) == "Stamp me?" for g in got)
+      and all(g.startswith(("ASK", "STILL ASK")) for g in got), got)
+got, _ = stamped_run(("--remind", "1", "--remind-max", "2"))
+match("S3 without --stamp: the lines are exactly the old ones", got,
+      [ASK + SQ("Stamp me?"), still("ASK ", SQ("Stamp me?"))])
+r = Rig(args=("--remind", "1", "--remind-max", "2", "--stamp"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.reg("waiting", "permission prompt", ms_now()); hold(1.4)
+r.reg("idle", mark=ms_now())
+match("S4 --stamp leaves ATTN, STILL ATTN and CLEAR alone", r.finish(), [ATTN, still("ATTN"), CLEAR])
+
 # -------------------------------------------------------------------- H: hints
 
 # H1. A permission prompt names the pending tool -- and NEVER its arguments.
@@ -592,6 +630,7 @@ for label, args in [
     ("nan remind", ("led", "--remind", "nan")),
     ("bad poll", ("led", "x")),
     ("three positionals", ("led", "1", "2")),
+    ("--stamp with a value", ("led", "--stamp=1")),
 ]:
     rc, err = usage_rc(*args)
     check("C usage error: " + label, rc == 1 and err.startswith("usage:") and "Traceback" not in err,

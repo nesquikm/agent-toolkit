@@ -62,6 +62,11 @@ blocked worker, one per new wait even when the state string has not changed:
                 safety net that does not depend on having seen a change: it
                 lists every open wait the registry shows, with the same suffix
                 an ASK or ATTN would carry.
+  With --stamp, ASK and STILL ASK carry ` @HH:MM:SS` -- the watcher's local
+                wall clock when it printed the line -- after the fixed fields and
+                before the ` -- "<q>"` hint. A reader that received the line late
+                (a loaded machine delays delivery, #39) can see how late, and
+                re-check before acting on a question that may already be answered.
   EXPIRE <text> the watcher's own end, so it never stops silently: with --for S
                 it exits after S seconds, and a SIGTERM (a Monitor timing out)
                 prints one too before it dies. Re-arm on it.
@@ -72,6 +77,9 @@ Flags that shape the stream rather than the watch:
   --only-blocking  print only what a human may need to act on: ASK, ATTN,
                    STILL, GATE, SWEEP, WARN and EXPIRE. DONE, CLEAR and GONE
                    are dropped.
+  --stamp          add ` @HH:MM:SS` to ASK and STILL ASK lines (see above). Off
+                   by default, so a watcher armed without it prints exactly
+                   the lines it printed before.
 """
 
 import glob
@@ -93,7 +101,7 @@ import time
 USAGE = (
     "usage: watch-workers.py <ledger.tsv> [poll_seconds] "
     "[--remind SECONDS] [--remind-max SECONDS] [--exclude NAME]... "
-    "[--sweep SECONDS] [--only-blocking] [--for SECONDS]"
+    "[--sweep SECONDS] [--only-blocking] [--for SECONDS] [--stamp]"
 )
 
 # What --only-blocking keeps out. A prefix list rather than a keep list, so a
@@ -1488,21 +1496,25 @@ def parse_args(argv):
     Monitor command stays valid. Flags may sit anywhere after the script name,
     in either `--flag value` or `--flag=value` spelling. Keys: ledger, poll,
     remind, remind_max, exclude (a set of names), sweep (0 = off),
-    only_blocking (bool), expire (seconds, 0 = never).
+    only_blocking (bool), expire (seconds, 0 = never), stamp (bool).
     """
     pos = []
     opts = {"--remind": REMIND, "--remind-max": REMIND_MAX, "--sweep": 0.0, "--for": 0.0}
     exclude = set()
     only_blocking = False
+    stamp = False
     i = 0
     while i < len(argv):
         a = argv[i]
         if a.startswith("--"):
             key, eq, val = a.partition("=")
-            if key == "--only-blocking":
+            if key in ("--only-blocking", "--stamp"):
                 if eq:
                     sys.exit(USAGE)  # a switch takes no value
-                only_blocking = True
+                if key == "--stamp":
+                    stamp = True
+                else:
+                    only_blocking = True
                 i += 1
                 continue
             if key not in opts and key != "--exclude":
@@ -1559,7 +1571,17 @@ def parse_args(argv):
         "ledger": pos[0], "poll": poll, "remind": remind,
         "remind_max": max(remind, remind_max), "exclude": exclude,
         "sweep": sweep, "only_blocking": only_blocking, "expire": expire,
+        "stamp": stamp,
     }
+
+
+_STAMP = False
+
+
+def stamp():
+    """` @HH:MM:SS` under --stamp, else nothing. Taken when the line is printed,
+    so it dates the line itself, not the wait it reports."""
+    return time.strftime(" @%H:%M:%S") if _STAMP else ""
 
 
 def emit(line, suffix):
@@ -1598,8 +1620,9 @@ def main():
     ledger, poll = args["ledger"], args["poll"]
     remind, remind_max = args["remind"], args["remind_max"]
     exclude, sweep, expire = args["exclude"], args["sweep"], args["expire"]
-    global _ONLY_BLOCKING
+    global _ONLY_BLOCKING, _STAMP
     _ONLY_BLOCKING = args["only_blocking"]
+    _STAMP = args["stamp"]
 
     # --- the watcher's own end ------------------------------------------------
     # Measured 2026-12-05 (#40): a Monitor ran this for its full 30 minutes and
@@ -1742,7 +1765,7 @@ def main():
                 # poll could sample past (#40). One per id, never again.
                 said.update(fresh_ids)
                 h = ev_open[fresh_ids[0]][1]
-                emit(f"ASK  {name}", f' -- "{h}"' if h else "")
+                emit(f"ASK  {name}{stamp()}", f' -- "{h}"' if h else "")
             qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
                 qid, asked, still, hint, pending, answered_ask, tx_ms = open_question(
@@ -1792,7 +1815,7 @@ def main():
                     if remind and r and tick >= r["next"]:
                         tag = "ASK " if state == "ask" else "ATTN"
                         age = age_text(tick - r["start"])
-                        emit(f"STILL {tag} {name} {age}", suffix)
+                        emit(f"STILL {tag} {name} {age}{stamp() if state == 'ask' else ''}", suffix)
                         r["step"] = min(r["step"] * 2, remind_max)
                         r["next"] = tick + r["step"]
                     continue
@@ -1814,7 +1837,7 @@ def main():
                 if qid is not None and qid in said or qid is None and ev_open and set(ev_open) <= said:
                     pass  # the events already reported this call; bookkeeping only
                 else:
-                    emit(f"ASK  {name}", suffix)
+                    emit(f"ASK  {name}{stamp()}", suffix)
                     if qid is not None:
                         said.add(qid)
                     if (
