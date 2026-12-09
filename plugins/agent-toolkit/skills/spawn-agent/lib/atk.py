@@ -3,7 +3,7 @@
 
     atk.py spawn  NAME REPO [--root DIR] [--config-dir DIR]
                             [--permission-mode manual] [--remote-control] [--dry-run]
-    atk.py ready  NAME [--timeout 45]
+    atk.py ready  NAME [--timeout 45] [--config-dir DIR]
     atk.py key    NAME KEY [--wait 8] [--lines 16]
     atk.py answer NAME --question RE --row RE [--key enter]
     atk.py close  NAME [--busy-ok]
@@ -193,9 +193,6 @@ def check_spawn_args(a, b):
         if cfg not in swept_profiles():
             raise Refuse("--config-dir %s is not a profile the registry lookups sweep "
                          "(~/.claude, ~/.claude-*, or CLAUDE_CONFIG_DIR); nothing could find the worker" % cfg)
-        if b.NAME == "herdr":
-            raise Refuse("--config-dir is not supported on herdr yet: `herdr agent start` passes no "
-                         "environment, and CLAUDE_CONFIG_DIR must be set before claude starts (#43)")
     return repo, cfg
 
 
@@ -277,10 +274,11 @@ def cmd_spawn(a):
         if b.NAME == "cmux":
             print(b.launch_line(repo, a.name, sid, extra, env), end="")
         else:
+            print(shlex.join(b.place_args(repo, a.name, env)))
             print(shlex.join(["herdr", "agent", "start", a.name, "--kind", "claude", "--pane", "<l1>", "--"]
                              + b.launch_args(a.name, sid, extra, env)))
         return 0
-    l1, l2 = b.place(rows, repo, a.name)
+    l1, l2 = b.place(rows, repo, a.name, env)
     # The row is on disk before anything is launched, so a crash between here and
     # readiness still leaves a slot this run can find and close.
     if not append_row(ledger, [a.name, l1, l2, "spawned", sid, "-", b.NAME]):
@@ -331,7 +329,26 @@ def cmd_ready(a):
     pin_pid(ledger, a.name, pid if rc == 0 else "")
     _, cwd, _ = owned(ledger, a.name, "cwd")
     print("%s pid=%s %s cwd=%s" % (a.name, pid, addr, cwd))
+    if a.config_dir:
+        # The lookups sweep every profile, so a worker that landed in the wrong one
+        # still registers. On herdr the profile rides on the tab's --env, and the
+        # pane's shell startup files run after that and may set or unset
+        # CLAUDE_CONFIG_DIR by directory (measured 2026-12-09, #43).
+        want = real(a.config_dir)
+        got = profile_of(pid, [want] + sorted(swept_profiles()))
+        if got != want:
+            raise Refuse("%s registered under %s, not --config-dir %s: something between the launch and "
+                         "claude reset CLAUDE_CONFIG_DIR (on herdr, the pane shell's startup files)"
+                         % (a.name, got or "no swept profile", want))
     return 0
+
+
+def profile_of(pid, profiles):
+    """The profile whose sessions/ holds <pid>.json, or None."""
+    for d in profiles:
+        if pid and os.path.exists(os.path.join(d, "sessions", "%s.json" % pid)):
+            return real(d)
+    return None
 
 
 # --- key / answer ---------------------------------------------------------------
@@ -587,6 +604,7 @@ def parse(argv):
     s = sub.add_parser("ready")
     s.add_argument("name")
     s.add_argument("--timeout", type=int, default=45)
+    s.add_argument("--config-dir")
     s = sub.add_parser("key")
     s.add_argument("name")
     s.add_argument("key")

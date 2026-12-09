@@ -118,7 +118,12 @@ check("G9 --config-dir named by CLAUDE_CONFIG_DIR -> allowed, and it is on the l
       rc == 0 and ("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) in shlex.split(out), err or out)
 rc, out, err = atk("spawn", "w1", repo, "--config-dir", unswept, "--dry-run", CLAUDE_CONFIG_DIR=unswept,
                    HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9")
-check("G10 herdr + --config-dir -> refused, naming #43", rc == 1 and "#43" in err, err)
+plines = out.splitlines()
+place = shlex.split(plines[0]) if len(plines) == 2 else []
+check("G10 herdr + --config-dir -> allowed: CLAUDE_CONFIG_DIR rides on the tab's --env, never in --settings (#43)",
+      rc == 0 and ("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) in place
+      and place[place.index("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) - 1] == "--env"
+      and "--settings" not in out, err or out)
 rc, out, err = atk("spawn", "w1", repo, "--dry-run", CMUX_SURFACE_ID="")
 check("G11 no host at all -> refused", rc == 1 and "supported terminal" in err, err)
 rc, out, err = atk("bogus")
@@ -152,6 +157,7 @@ def doc_lines(path, start):
 
 cm = [l for l in doc_lines(os.path.join(hosts, "cmux.md"), "cmux send --workspace") if "claude -n" in l]
 hd = [l for l in doc_lines(os.path.join(hosts, "herdr.md"), "herdr agent start ") if "--kind claude" in l]
+tc = [l.split("$(", 1)[1].rsplit(")", 1)[0] for l in doc_lines(os.path.join(hosts, "herdr.md"), "OUT=$(herdr tab create ")]
 variants = [([], "plain"), (["--permission-mode", "manual"], "manual"),
             (["--remote-control"], "remote"), (["--permission-mode", "manual", "--remote-control"], "manual+remote")]
 events = os.path.join(tmp, "spawn-agent", SLOT + ".events")
@@ -174,8 +180,17 @@ for flags, tag in variants:
 for flags, tag in variants:
     rc, out, err = atk("spawn", "w1", repo, "--dry-run", *flags,
                        HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9")
-    got = shlex.split(out)
+    lines = out.splitlines()
+    got = shlex.split(lines[-1]) if lines else []
     ev9 = os.path.join(tmp, "spawn-agent", "w9-p1.events")
+    # The tab carries the environment (#43): `herdr agent start` passes none, but the
+    # claude it starts inherits the pane shell's, and `tab create --env` sets that.
+    wplace = shlex.split(tc[0].replace("${LEDGER%.tsv}.events", ev9).replace("$WS", "w9")
+                         .replace("$REPO", os.path.realpath(repo)).replace("$NAME", "w1")) if len(tc) == 1 else None
+    check("D herdr %s placement == herdr.md's tab create, --env included" % tag,
+          len(lines) == 2 and wplace is not None and shlex.split(lines[0]) == wplace,
+          "want: %s\ngot:  %s" % (wplace, lines[:1]))
+    check("D herdr %s launch carries no --settings" % tag, got != [] and "--settings" not in got, got)
     want = None
     for l in hd:
         has_pm, has_rc = "--permission-mode" in l, "--remote-control" in l
@@ -335,6 +350,14 @@ if a[:2] == ["pane", "get"]:
     tab = st["tabs"].get(a[2])
     if tab is None: print(json.dumps({"error": {"code": "pane_not_found"}})); sys.exit(1)
     print(json.dumps({"result": {"pane": {"pane_id": a[2], "tab_id": tab}}, "type": "pane_info"}))
+elif a[:2] == ["agent", "start"]:
+    n = st.get("starts", 0) + 1
+    st["starts"] = n
+    json.dump(st, open(os.environ["FAKE_HERDR"], "w"))
+    code = st.get("start_err") if n <= st.get("busy", 0) else None
+    # Real herdr writes its error JSON to stderr, not stdout (measured on 0.8.0).
+    if code: print(json.dumps({"error": {"code": code, "message": "x"}}), file=sys.stderr); sys.exit(1)
+    print(json.dumps({"result": {"type": "agent_started"}}))
 elif a[:2] == ["pane", "list"]:
     if st.get("garbled"): print("not json"); sys.exit(0)
     print(json.dumps({"result": {"panes": [{"pane_id": p, "tab_id": t} for p, t in st["tabs"].items()]}}))
@@ -361,11 +384,50 @@ check("R6b herdr: the user split the worker's tab -> only the worker's pane clos
 got, err = herdr_close({"w9:p1": "w9:t1", "w9:p5": "w9:t5"}, garbled=True)
 check("R6c herdr: panes cannot be counted -> only the worker's pane closes", got == ["pane close w9:p5"], (got, err))
 
+# 6d. herdr launch: a pane whose shell is still starting refuses `agent start` with
+# agent_pane_busy and starts nothing (first live run, 2026-12-09, #43). Retry that
+# one refusal briefly; never retry any other error.
+def herdr_launch(busy, err_code="agent_pane_busy", wait=None):
+    stf = os.path.join(tmp, "herdr-%d.json" % len(os.listdir(tmp)))
+    json.dump({"tabs": {}, "busy": busy, "start_err": err_code}, open(stf, "w"))
+    code = "import herdr_backend as h\n"
+    if wait is not None:
+        code += "h.START_WAIT = %r\n" % wait
+    code += ("try:\n    h.launch('w9:p5', '/r', 'w1', 'sid', [], [])\n    print('OK')\n"
+             "except h.HostError as e:\n    print('ERR', e)\n")
+    t0 = time.monotonic()
+    rc, out, err = py(code, HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                      FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+    starts = sum(1 for l in open(stf + ".log") if l.startswith("agent start")) if os.path.exists(stf + ".log") else 0
+    return out.strip(), starts, time.monotonic() - t0, err
+
+
+out, n, dt, err = herdr_launch(2)
+check("R6d herdr: agent_pane_busy twice, then ready -> launched on the 3rd try", out == "OK" and n == 3, (out, n, err))
+out, n, dt, err = herdr_launch(1, err_code="agent_not_supported")
+check("R6e herdr: any other agent start error -> no retry, refused", out.startswith("ERR") and n == 1, (out, n, err))
+out, n, dt, err = herdr_launch(10 ** 6, wait=1.0)
+check("R6f herdr: a pane that never frees -> refused once START_WAIT runs out", out.startswith("ERR") and "agent_pane_busy" in out
+      and 2 <= n and dt < 5, (out, n, dt, err))
+
 # 7. ready never pins an empty pid
 open(LED2, "w").write("w1\tSURF\tPANE\tspawned\tsid\t-\tcmux\n")
 rc, out, err = py("import atk\ntry:\n    atk.pin_pid(%r, 'w1', '')\nexcept atk.Refuse as e:\n    print('refused', e)" % LED2)
 check("R7 ready: an empty pid is refused and the row keeps '-'",
       out.startswith("refused") and open(LED2).read().split("\t")[5] == "-", out + err)
+
+# 7b. ready --config-dir: the worker must have registered under THAT profile. A shell
+# startup file can rewrite CLAUDE_CONFIG_DIR after the tab's --env set it (measured
+# 2026-12-09: a chpwd/startup hook choosing the profile by directory), and the
+# registry lookups sweep every profile, so `ready` alone would call it a success.
+pa, pb = os.path.join(tmp, "prof-a"), os.path.join(tmp, "prof-b")
+for d in (pa, pb):
+    os.makedirs(os.path.join(d, "sessions"))
+open(os.path.join(pb, "sessions", "4242.json"), "w").write("{}")
+rc, out, err = py("import atk, json\nprint(json.dumps([atk.profile_of('4242', [%r, %r]), atk.profile_of('4243', [%r, %r])]))"
+                  % (pa, pb, pa, pb))
+check("R7b ready --config-dir: the profile a pid registered under is found, or none",
+      rc == 0 and json.loads(out) == [os.path.realpath(pb), None], out + err)
 
 # 8. close refuses an unregistered worker that is still alive
 me = subprocess.run([sys.executable, os.path.join(SK, "lib", "me.py"), "sessionId"],

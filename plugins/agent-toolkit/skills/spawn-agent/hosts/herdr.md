@@ -114,8 +114,10 @@ no such cap. And the user reads a fan-out by its labels either way.
 
 ```bash
 WS="$HERDR_WORKSPACE_ID"; [ -n "$WS" ] || { echo "no workspace" >&2; exit 1; }
-# One tab per worker. --cwd and --label are both load-bearing; see below.
-OUT=$(herdr tab create --workspace "$WS" --cwd "$REPO" --label "$NAME" --no-focus)
+CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+# One tab per worker. --cwd, --label and --env are all load-bearing; see below.
+OUT=$(herdr tab create --workspace "$WS" --cwd "$REPO" --label "$NAME" --no-focus --env "AGENT_TOOLKIT_EVENTS=${LEDGER%.tsv}.events")
 L1=$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["root_pane"]["pane_id"])')
 L2=$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["root_pane"]["terminal_id"])')
 [ -n "$L1" ] && [ -n "$L2" ] || { echo "no pane came back; not launching" >&2; exit 1; }
@@ -128,7 +130,9 @@ the tidiest close, and it is derivable from the pane at any time via
 When the user did ask for a split:
 
 ```bash
-herdr pane split --current --direction right --cwd "$REPO" --no-focus
+CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
+LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
+herdr pane split --current --direction right --cwd "$REPO" --no-focus --env "AGENT_TOOLKIT_EVENTS=${LEDGER%.tsv}.events"
 ```
 
 Read the new pane from `.result.pane.pane_id`. Split a wide pane `right` and a narrow
@@ -145,6 +149,41 @@ element, not a fragment of a shell string, so a path containing a space is passe
 verbatim and there is nothing to escape. Verified with a scratch repo at
 `…/scratchpad/herdr probe repo`: the pane's `cwd` came back byte-identical. cmux's
 `zsh:cd:1: string not in pwd` failure cannot occur here.
+
+**`--env` is how the worker gets its environment, and it has to be here, at
+placement.** `herdr agent start` (§4) builds claude's argv itself and passes no
+environment of its own. But it types that argv into the pane's shell, so the `claude`
+it starts inherits the shell's environment, and `--env` sets the environment of the
+shell that `tab create` and `pane split` launch. Measured 2026-12-09 on herdr 0.8.0
+(#43): `--env "ATK_PROBE2=a b\"c"` came back byte-identical from `echo` in the new
+pane. `ps eww` on the `claude` that `agent start` launched there showed
+`AGENT_TOOLKIT_EVENTS`, and its hook wrote `{"ev":"start"}` at readiness. Each value is
+one argv element, so nothing is quoted twice.
+
+A worker in another profile adds a second flag, `--env "CLAUDE_CONFIG_DIR=$CFG"`, and
+nothing else changes. This is the only way to hand herdr a profile. A `--settings`
+`env` block can't do it, because settings are read *from* the profile directory, too
+late to choose it. `$CFG` must be a profile the registry lookups sweep (`~/.claude`,
+`~/.claude-*`, or a segment of your own `CLAUDE_CONFIG_DIR`), or nothing will ever
+find the worker. `atk.py spawn --config-dir` checks that for you.
+
+**The pane's shell gets the last word on `CLAUDE_CONFIG_DIR`, and it may use it.**
+`--env` sets the variable *before* the shell's startup files run. A startup file that
+picks the profile by directory, set or unset on start and on every `cd`, runs after it
+and wins. Measured 2026-12-09 on the machine this was written on: `--env` reached the
+shell (a neighbouring `--env CLAUDE_CONFIG_DIRX=2` arrived intact), the `.zshrc`
+hook then unset `CLAUDE_CONFIG_DIR`, and the worker registered under `~/.claude`.
+Readiness alone doesn't catch this, because the lookups sweep every profile and find
+the worker wherever it landed. So pass the same flag to readiness:
+`atk.py ready <name> --config-dir "$CFG"` refuses, naming the profile it actually
+found, when the worker's registry record is not under `$CFG`. By hand: after
+readiness, `<CFG>/sessions/<pid>.json` must exist. cmux has no such gap, because its
+line sets the variable on the `claude` command itself, after the `cd`.
+
+The variables belong to the pane's shell, not to the worker alone. After the worker
+exits, a `claude` started by hand in that same tab would also write question events
+into this run's directory. Teardown closes the tab (§7), so this lasts only as long as
+the tab does.
 
 An explicit `--label` survives; the pane's `terminal_title` separately becomes
 `✳ <name>` once the agent is up. Pass `--label "$NAME"` so the tab bar reads the
@@ -173,10 +212,17 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
-LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID"
 ```
+
+The line carries no environment, and it doesn't need to. `AGENT_TOOLKIT_EVENTS` (and,
+for another profile, `CLAUDE_CONFIG_DIR`) is already in the pane: §3 put it there
+with `--env`. A pane placed without that flag still launches a healthy worker, but its
+questions reach the watcher only through the registry fallback, and the first one
+prints `WARN ASK … no hook event`. Through v0.13.0 this line carried the variable in a
+`--settings` JSON `env` block. That also works (measured live 2026-12-09), but it
+can't select a profile, and it put a second `--settings` next to the one a wrapper
+may already inject.
 
 With a permission class, after the same separator:
 
@@ -185,9 +231,7 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
-LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}" --permission-mode manual
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --permission-mode manual
 ```
 
 ### Remote control — opt-in, and only when the caller asks
@@ -203,9 +247,7 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
-LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}" --remote-control "$NAME"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --remote-control "$NAME"
 ```
 
 ```bash
@@ -213,9 +255,7 @@ L1="<column 2 of the row you just wrote>"
 NAME="<the worker name>"; SID="<the session id you minted>"
 [ -n "$L1" ] || { echo "no pane; not launching" >&2; exit 1; }
 [ -n "$NAME" ] && [ -n "$SID" ] || { echo "empty NAME or SID; not launching" >&2; exit 1; }
-CALLER_SLOT="${HERDR_PANE_ID//:/-}"; [ -n "$CALLER_SLOT" ] || exit 1
-LEDGER="${TMPDIR:-/tmp}/spawn-agent/${CALLER_SLOT}.tsv"
-herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}" --permission-mode manual --remote-control "$NAME"
+herdr agent start "$NAME" --kind claude --pane "$L1" -- -n "$NAME" --session-id "$SID" --permission-mode manual --remote-control "$NAME"
 ```
 
 **Opt-in is forced, not stylistic.** `--remote-control` HARD-EXITS before the

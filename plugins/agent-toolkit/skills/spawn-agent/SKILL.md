@@ -2462,7 +2462,7 @@ host with the section 0 table and runs the commands the host file documents:
 ```bash
 A="${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/atk.py"
 python3 "$A" spawn  <name> <repo> [--root DIR] [--config-dir DIR] [--permission-mode manual] [--remote-control]
-python3 "$A" ready  <name>                        # waits for registration, pins the pid
+python3 "$A" ready  <name> [--config-dir DIR]     # waits for registration, pins the pid
 python3 "$A" answer <name> --question RE --row RE # checks the screen, then presses enter
 python3 "$A" key    <name> <key>                  # one key, then the screen tail
 python3 "$A" close  <name> [--busy-ok]
@@ -2479,8 +2479,10 @@ python3 "$A" close  <name> [--busy-ok]
   outside DIR. `--config-dir DIR` launches the worker under that profile, and is
   refused unless the profile is one the registry lookups sweep (`~/.claude`,
   `~/.claude-*`, or `CLAUDE_CONFIG_DIR`), since nothing could find the worker
-  otherwise. On herdr, `--config-dir` is refused for now (#43): `herdr agent start`
-  passes no environment.
+  otherwise. On herdr the profile rides on the worker's tab (`tab create --env`),
+  because `herdr agent start` passes no environment of its own (#43). The pane
+  shell's startup files run after that and may reset it, so give `ready` the same
+  `--config-dir`: it then refuses unless the worker registered under that profile.
 - **ready** stops at once on an `owned.py` refusal (exit 2 or higher) rather than
   waiting it out, and exits 3 when the worker never registers.
 - **key** and **answer** require `owned.py` to answer 0 first, so the `.owner`
