@@ -282,6 +282,21 @@ r.reg("idle", mark=now_ms()); hold()
 check("WS --stamp: the event-path ASK carries the hook's asked time", r.finish(),
       ['%s @%s -- "stamped?"' % (ASK, time.strftime("%H:%M:%S", time.localtime(t_asked))), DONE])
 
+# WS2-WS3. A hook event's `t` is data, not a promise (#49 review 2). Under --stamp an
+#     out-of-range one (1e30) used to kill the watcher inside time.localtime, and the
+#     event never retires, so every re-arm died the same way. A `t` outside the week
+#     window wait_age uses gets no stamp: the line prints bare, the watcher lives on.
+for tag, bad in (("WS2", 1e30), ("WS3", time.time() - 8 * 86400)):
+    r = Rig(args=("--stamp",))
+    r.reg("busy", mark=int((min(bad, time.time()) - 5) * 1000) if bad < 1e12 else now_ms() - 1000); hold()
+    r.event("pre", "toolu_" + tag, "bad clock?", t=bad); hold()
+    r.event("post", "toolu_" + tag); hold()
+    r.reg("idle", mark=now_ms()); hold()
+    got = r.finish()
+    check("%s --stamp, hook t=%r -> the ASK prints without a stamp and the watcher survives to DONE" % (tag, bad),
+          [g for g in got if not g.startswith("WARN")][-1:], [DONE])
+    check("%s ... and no ASK line carries a stamp" % tag, [g for g in got if g.startswith("ASK") and " @" in g], [])
+
 # --- the hook itself -------------------------------------------------------
 def hook(payload, env_dir):
     env = {k: v for k, v in os.environ.items() if k != "AGENT_TOOLKIT_EVENTS"}

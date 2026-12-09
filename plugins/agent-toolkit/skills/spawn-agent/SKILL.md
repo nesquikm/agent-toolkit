@@ -1243,7 +1243,13 @@ To leave out a worker you have parked on purpose, add `--exclude <name>` to that
   check `owned.py … status` before acting. Without the flag the lines are exactly as
   before, and with it the name, the age and the quoted question sit in the same
   places, so a reader that splits on spaces or matches ` -- "(.*)"$` still works.
-  The stamp is local time with no date.
+  The stamp is local time with no date. No stamp is printed when the asked time is
+  unknown or out of range (more than a week old, or ahead of the clock). The stamp
+  is never "now" standing in for the asked time. The hook event for that exact
+  call is the source; there is no fallback to the oldest open event. Without a hook
+  event the registry's mark is used, and the registry can rewrite that mark while
+  the question stays open, so a re-armed watcher with no hook event may show a
+  later time than the real one.
 - `--exclude` is for a worker that is deliberately parked on a question for the owner.
   Remove it once the worker is unparked. Never filter `STILL`: a reminder is the second
   chance at a question whose first line was lost.

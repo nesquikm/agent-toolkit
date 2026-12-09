@@ -68,7 +68,10 @@ blocked worker, one per new wait even when the state string has not changed:
                 same on every STILL ASK for that question. A reader whose line
                 arrived late (a loaded machine delays delivery, #39) sees the lag
                 as arrival minus stamp minus the age, and a re-armed watcher can't
-                pass an old question off as fresh.
+                pass an old question off as fresh. No stamp when the asked time
+                is unknown or out of range; never "now" in its place. Without a
+                hook event the registry's mark is used, and the registry can
+                rewrite it under an open question, so such a stamp may be late.
   EXPIRE <text> the watcher's own end, so it never stops silently: with --for S
                 it exits after S seconds, and a SIGTERM (a Monitor timing out)
                 prints one too before it dies. Re-arm on it.
@@ -1585,19 +1588,35 @@ def stamp(asked):
     ASKED (epoch seconds), not the time the line is printed. Every STILL ASK for
     one question carries the same stamp, so a reader gets the delivery lag as
     arrival minus stamp minus the line's age, and a re-armed watcher's ASK for a
-    question open twenty minutes says so instead of passing as fresh."""
-    return time.strftime(" @%H:%M:%S", time.localtime(asked)) if _STAMP and asked else ""
+    question open twenty minutes says so instead of passing as fresh.
+
+    No stamp at all when the time is unknown (None) or untrustworthy: outside the
+    week window wait_age uses, or anything time.localtime rejects. A hook event's
+    `t` is data from another process; one out-of-range value (1e30) used to raise
+    here, outside emit's net, and kill the watcher -- and since that event never
+    retires, every re-arm died the same way (#49 review). The line still prints."""
+    if not _STAMP or asked is None:
+        return ""
+    try:
+        age = time.time() - float(asked)
+        if not -5 <= age <= 7 * 86400:  # a few seconds ahead is clock jitter, not a fact
+            return ""
+        return time.strftime(" @%H:%M:%S", time.localtime(float(asked)))
+    except Exception:
+        return ""
 
 
 def asked_at(qid, ev_open, mark):
-    """When the question behind this wait was asked, in epoch seconds: the hook's
-    own `t` when the events saw it (exact, about 10 ms before the registry's
-    `waiting`), else the registry's statusUpdatedAt, else now."""
+    """When the question behind this wait was asked, in epoch seconds, or None when
+    nothing says: the hook's own `t` for that call when the events saw it (exact,
+    about 10 ms before the registry's `waiting`), else the registry's
+    statusUpdatedAt. Never "now", which would pass for a fact. There is no
+    "oldest open event" fallback: an interrupted question's pre that has not been
+    retired yet would date a new question by the old one (#49 review)."""
     if qid is not None and qid in ev_open:
         return ev_open[qid][0]
-    if ev_open:
-        return min(t for t, _ in ev_open.values())
-    return time.time() - wait_age(mark)
+    age = wait_age(mark)
+    return time.time() - age if age > 0 else None
 
 
 def emit(line, suffix):

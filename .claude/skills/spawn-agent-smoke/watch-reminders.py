@@ -428,6 +428,14 @@ r.reg("waiting", "permission prompt", ms_now()); hold(1.4)
 r.reg("idle", mark=ms_now())
 match("S4 --stamp leaves ATTN, STILL ATTN and CLEAR alone", r.finish(), [ATTN, still("ATTN"), CLEAR])
 
+# S5. No asked time known -> no stamp, never "now" posing as one (#49 review 2). A
+#     registry wait with no statusUpdatedAt, no transcript call and no events.
+r = Rig(args=("--remind", "1", "--remind-max", "2", "--stamp"))
+r.reg("waiting", "input needed"); hold(1.6)
+got = r.finish()
+check("S5 no mark, no event -> ASK and STILL ASK print with no stamp",
+      bool(got) and got[0] == "ASK  " + NAME and all(" @" not in g for g in got), got)
+
 # -------------------------------------------------------------------- H: hints
 
 # H1. A permission prompt names the pending tool -- and NEVER its arguments.
