@@ -375,7 +375,8 @@ check("R14c empty waitingFor -> no ASK, no STILL ASK", bool(got) and not
       [g for g in got if g.startswith("ASK") or g.startswith("STILL ASK")], got)
 
 # S. --stamp (#39): ASK and STILL ASK carry the watcher's wall clock, so a line that
-#    reached its reader late says how late. Opt-in, so a watcher armed without it
+#    reached its reader late says how late. The stamp is the time the question was
+#    ASKED, the same on every reminder for it. Opt-in, so a watcher armed without it
 #    prints exactly what it printed before. The stamp sits after the fixed fields
 #    and before the ` -- "<q>"` hint, so a reader that splits on whitespace for the
 #    name and the age, or takes the hint with ` -- "(.*)"$`, reads the same values.
@@ -386,18 +387,33 @@ def stamped_run(args):
     r = Rig(args=args)
     r.reg("busy", mark=ms_now()); hold(0.6)
     r.tx_line(prompt("go")); r.tx_line(ask_use("s1", "Stamp me?"))
-    r.reg("waiting", "input needed", ms_now()); hold(1.6)
-    t = time.time()
-    return r.finish(), t
+    asked = time.time()
+    r.reg("waiting", "input needed", int(asked * 1000)); hold(1.6)
+    return r.finish(), asked
 
 
-got, t = stamped_run(("--remind", "1", "--remind-max", "2", "--stamp"))
+def stamp_epoch(line, near):
+    """The epoch second a line's @HH:MM:SS names, taken on the day of `near`."""
+    m = re.search(r" @(\d\d:\d\d:\d\d)(?: |$)", line)
+    if not m:
+        return None
+    day = time.strftime("%Y-%m-%d ", time.localtime(near))
+    return time.mktime(time.strptime(day + m.group(1), "%Y-%m-%d %H:%M:%S"))
+
+
+got, asked = stamped_run(("--remind", "1", "--remind-max", "2", "--stamp"))
 match("S1 --stamp: ASK and STILL ASK carry @HH:MM:SS before the hint", got,
       [ASK + STAMP + SQ("Stamp me?"), r"STILL ASK  %s \d+[smh](?:\d\dm)?%s%s" % (N, STAMP, SQ("Stamp me?"))])
-stamps = [re.search(r" @(\d\d:\d\d:\d\d) ", g) for g in got]
-near = all(m and abs((time.mktime(time.strptime(time.strftime("%Y-%m-%d ", time.localtime(t)) + m.group(1),
-                                                "%Y-%m-%d %H:%M:%S")) - t)) < 5 for m in stamps)
-check("S1b the stamp is the local wall clock of the line (within 5 s)", bool(stamps) and near, got)
+eps = [stamp_epoch(g, asked) for g in got]
+check("S1b the stamp is when the question was asked, and STILL ASK repeats it unchanged",
+      len(eps) == 2 and None not in eps and eps[0] == eps[1] and abs(eps[0] - asked) < 1.5, (got, asked))
+r = Rig(args=("--remind", "1", "--remind-max", "2", "--stamp"))
+old = time.time() - 300
+r.reg("waiting", "input needed", int(old * 1000)); hold(1.0)
+got1 = r.finish()
+e = stamp_epoch(got1[0], old) if got1 else None
+check("S1c a re-armed watcher's ASK for a question open 5 min is stamped 5 min ago, not now",
+      bool(got1) and got1[0].startswith("ASK  " + NAME + " @") and e is not None and abs(e - old) < 1.5, (got1, old))
 check("S2 an old reader still gets name, age and hint from stamped lines",
       len(got) == 2 and got[0].split()[0] == "ASK" and got[0].split()[1] == NAME
       and got[1].split()[:3] == ["STILL", "ASK", NAME] and re.fullmatch(r"\d+[smh](?:\d\dm)?", got[1].split()[3])

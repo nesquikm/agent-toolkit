@@ -62,11 +62,13 @@ blocked worker, one per new wait even when the state string has not changed:
                 safety net that does not depend on having seen a change: it
                 lists every open wait the registry shows, with the same suffix
                 an ASK or ATTN would carry.
-  With --stamp, ASK and STILL ASK carry ` @HH:MM:SS` -- the watcher's local
-                wall clock when it printed the line -- after the fixed fields and
-                before the ` -- "<q>"` hint. A reader that received the line late
-                (a loaded machine delays delivery, #39) can see how late, and
-                re-check before acting on a question that may already be answered.
+  With --stamp, ASK and STILL ASK carry ` @HH:MM:SS` -- the local time the
+                question was ASKED (the hook event's time, else the registry's) --
+                after the fixed fields and before the ` -- "<q>"` hint. It is the
+                same on every STILL ASK for that question. A reader whose line
+                arrived late (a loaded machine delays delivery, #39) sees the lag
+                as arrival minus stamp minus the age, and a re-armed watcher can't
+                pass an old question off as fresh.
   EXPIRE <text> the watcher's own end, so it never stops silently: with --for S
                 it exits after S seconds, and a SIGTERM (a Monitor timing out)
                 prints one too before it dies. Re-arm on it.
@@ -1578,10 +1580,24 @@ def parse_args(argv):
 _STAMP = False
 
 
-def stamp():
-    """` @HH:MM:SS` under --stamp, else nothing. Taken when the line is printed,
-    so it dates the line itself, not the wait it reports."""
-    return time.strftime(" @%H:%M:%S") if _STAMP else ""
+def stamp(asked):
+    """` @HH:MM:SS` under --stamp, else nothing: the local time the question was
+    ASKED (epoch seconds), not the time the line is printed. Every STILL ASK for
+    one question carries the same stamp, so a reader gets the delivery lag as
+    arrival minus stamp minus the line's age, and a re-armed watcher's ASK for a
+    question open twenty minutes says so instead of passing as fresh."""
+    return time.strftime(" @%H:%M:%S", time.localtime(asked)) if _STAMP and asked else ""
+
+
+def asked_at(qid, ev_open, mark):
+    """When the question behind this wait was asked, in epoch seconds: the hook's
+    own `t` when the events saw it (exact, about 10 ms before the registry's
+    `waiting`), else the registry's statusUpdatedAt, else now."""
+    if qid is not None and qid in ev_open:
+        return ev_open[qid][0]
+    if ev_open:
+        return min(t for t, _ in ev_open.values())
+    return time.time() - wait_age(mark)
 
 
 def emit(line, suffix):
@@ -1765,7 +1781,7 @@ def main():
                 # poll could sample past (#40). One per id, never again.
                 said.update(fresh_ids)
                 h = ev_open[fresh_ids[0]][1]
-                emit(f"ASK  {name}{stamp()}", f' -- "{h}"' if h else "")
+                emit(f"ASK  {name}{stamp(ev_open[fresh_ids[0]][0])}", f' -- "{h}"' if h else "")
             qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
                 qid, asked, still, hint, pending, answered_ask, tx_ms = open_question(
@@ -1815,7 +1831,7 @@ def main():
                     if remind and r and tick >= r["next"]:
                         tag = "ASK " if state == "ask" else "ATTN"
                         age = age_text(tick - r["start"])
-                        emit(f"STILL {tag} {name} {age}{stamp() if state == 'ask' else ''}", suffix)
+                        emit(f"STILL {tag} {name} {age}{stamp(r['asked']) if state == 'ask' else ''}", suffix)
                         r["step"] = min(r["step"] * 2, remind_max)
                         r["next"] = tick + r["step"]
                     continue
@@ -1837,7 +1853,7 @@ def main():
                 if qid is not None and qid in said or qid is None and ev_open and set(ev_open) <= said:
                     pass  # the events already reported this call; bookkeeping only
                 else:
-                    emit(f"ASK  {name}{stamp()}", suffix)
+                    emit(f"ASK  {name}{stamp(asked_at(qid, ev_open, mark))}", suffix)
                     if qid is not None:
                         said.add(qid)
                     if (
@@ -1897,6 +1913,7 @@ def main():
                 reminders[name] = {
                     "state": state,
                     "start": tick - wait_age(mark),
+                    "asked": asked_at(qid, ev_open, mark),
                     "next": tick + remind,
                     "step": remind,
                 }

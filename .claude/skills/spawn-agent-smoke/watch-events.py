@@ -26,7 +26,7 @@ fails = 0
 
 
 class Rig:
-    def __init__(self, events=True, pre_events=()):
+    def __init__(self, events=True, pre_events=(), args=()):
         self.d = tempfile.mkdtemp(prefix="replay-")
         for sub in ("sessions", "home", "projects/-replay-cwd"):
             os.makedirs(os.path.join(self.d, sub))
@@ -42,7 +42,7 @@ class Rig:
         with open(led, "w") as fh:
             fh.write("\t".join([NAME, "L1", "L2", "spawned", SID, str(os.getpid()), "cmux"]) + "\n")
         env = dict(os.environ, CLAUDE_CONFIG_DIR=self.d, HOME=os.path.join(self.d, "home"))
-        self.w = subprocess.Popen([sys.executable, "-u", W, led, str(POLL)],
+        self.w = subprocess.Popen([sys.executable, "-u", W, led, str(POLL), *args],
                                   stdout=subprocess.PIPE, text=True, env=env)
 
     def reg(self, status, waiting_for=None, mark=None):
@@ -269,6 +269,18 @@ r.reg("busy", mark=now_ms()); hold()
 r.event(None, raw='{"t": 1, "ev": "pre", "id": "toolu_tor'); r.event("pre", "toolu_ok", "intact?"); hold()
 check("W10 torn event line skipped, the next one read", r.finish(), [Q("intact?")])
 
+
+# WS. --stamp on the event path (#39, #49 review): the ASK a hook event produces is
+#     stamped with the hook's own `t`, when the question was asked, not when the
+#     line was printed. The pre is dated 90 s back, so a print-time stamp would miss.
+t_asked = time.time() - 90
+r = Rig(args=("--stamp",))
+r.reg("busy", mark=int((t_asked - 5) * 1000)); hold()  # older than the pre, so it can't retire it
+r.event("pre", "toolu_ws", "stamped?", t=t_asked); hold()
+r.event("post", "toolu_ws"); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("WS --stamp: the event-path ASK carries the hook's asked time", r.finish(),
+      ['%s @%s -- "stamped?"' % (ASK, time.strftime("%H:%M:%S", time.localtime(t_asked))), DONE])
 
 # --- the hook itself -------------------------------------------------------
 def hook(payload, env_dir):
