@@ -297,6 +297,21 @@ for tag, bad in (("WS2", 1e30), ("WS3", time.time() - 8 * 86400)):
           [g for g in got if not g.startswith("WARN")][-1:], [DONE])
     check("%s ... and no ASK line carries a stamp" % tag, [g for g in got if g.startswith("ASK") and " @" in g], [])
 
+# WS4. The STILL ASK repeats the stamp its ASK printed (#49 review 3). The event-path
+#     ASK prints from the hook's `t` before the transcript shows the call; the
+#     registry's mark lands a moment later. Here they straddle a second boundary
+#     (t at .95 s, the mark 0.3 s on), so a reminder that re-derived its time from
+#     the mark would read one second later than the ASK.
+base = int(time.time()) - 30 + 0.95
+r = Rig(args=("--stamp", "--remind", "1", "--remind-max", "1"))
+r.reg("busy", mark=int((base - 5) * 1000)); hold()
+r.event("pre", "toolu_ws4", "same second?", t=base); hold()
+r.reg("waiting", "input needed", int((base + 0.3) * 1000)); hold(8)
+got = r.finish()
+st = [g.split(" @")[1][:8] for g in got if g.startswith(("ASK", "STILL ASK")) and " @" in g]
+check("WS4 the STILL ASK carries the stamp its ASK printed",
+      (len(st) >= 2, len(set(st))), (True, 1))
+
 # --- the hook itself -------------------------------------------------------
 def hook(payload, env_dir):
     env = {k: v for k, v in os.environ.items() if k != "AGENT_TOOLKIT_EVENTS"}

@@ -3336,7 +3336,7 @@ W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-events.py" "$W"
 ```
 
-PASS is **exit 0** and twenty-seven `PASS` lines ending in `FAILURES: 0`. It finds
+PASS is **exit 0** and twenty-eight `PASS` lines ending in `FAILURES: 0`. It finds
 `worker-event.py` next to the watcher.
 
 What it guards is #40, together with the stale half of #39. Each poll the watcher
@@ -3379,6 +3379,8 @@ each registry write. The ids the hook reports are the ones the transcript record
   `--stamp` the first used to crash the watcher inside `time.localtime`, and since that
   event never retires, every re-arm crashed too. Both cases now print a bare `ASK`, and
   the watcher lives on to `DONE`.
+- **WS4**: a `STILL ASK` repeats the stamp its event-path `ASK` printed, even when the
+  registry's mark lands a moment later across a second boundary.
 - **H1–H6** run the hook itself. With the variable unset it writes nothing and prints
   nothing. It never records the options or the answer, it creates the directory with
   mode 0700, it ignores every other tool, a session id shaped like a path, and junk
