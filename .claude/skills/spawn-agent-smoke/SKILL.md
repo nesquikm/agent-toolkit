@@ -3438,7 +3438,7 @@ parser, not the feature. That contrast is the check.
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and seventy-one `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and seventy-six `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3507,6 +3507,13 @@ caller. Nothing is placed and no worker starts.
   - P11: the record is 0600, and a symlink planted at its name is replaced, never
     written through.
   - P12: `spawn` without `--config-dir` records `-`.
+- **Q1–Q3, #48's round-three follow-ups:**
+  - Q1, Q1b: `parse_environ` on a canned `/proc/<pid>/environ` blob. Values stay
+    whole, entries with no `=` are dropped, the parse stops at the first empty entry,
+    and an empty blob is `None`. The Linux parse runs on any machine.
+  - Q2: a sidecar that is a directory gets a worded refusal, not `IsADirectoryError`.
+  - Q3: a symlink planted at the sidecar's temp name gets a worded refusal, not
+    `FileExistsError`, and nothing is written through it.
 
 **Mutations.** Each fix was reverted on its own, and each reversion fails its case:
 
@@ -3534,6 +3541,7 @@ caller. Nothing is placed and no worker starts.
 | record written in place, not via an O_EXCL temp file | P11 |
 | empty record read as "no profile" | P7c |
 | record written only with `--config-dir` | P12 |
+| environment parse doesn't stop at the first empty entry | Q1 |
 | no live-carrier check | R8 |
 | no name re-check under the append lock | R9 |
 
