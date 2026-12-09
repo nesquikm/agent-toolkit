@@ -3418,7 +3418,7 @@ parser, not the feature. That contrast is the check.
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and fifty-six `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and sixty-three `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3463,11 +3463,21 @@ caller. Nothing is placed and no worker starts.
   - R6d–R6f: herdr's `agent start` is retried on `agent_pane_busy` only (a new
     tab's shell still starting), until `START_WAIT` runs out. The fake writes that
     error to stderr, as herdr 0.8.0 does.
-  - R7: `ready` refuses an empty pid. R7b: `profile_of`, which `ready --config-dir`
-    uses, finds the profile a pid registered under, or none.
+  - R7: `ready` refuses an empty pid.
   - R8: `close` refuses an alive but unregistered worker, found by its minted id.
   - R9: 8 parallel appends of one name write exactly one row. The name is
     re-checked inside the append lock.
+- **P1–P8, the requested profile (#43, #48 review),** through `atk ready` itself,
+  against a fake registry and a live carrier process:
+  - P1: `spawn --config-dir` (herdr, with the fake `herdr`) records the profile as
+    `<events>/<sid>.profile`.
+  - P2: plain `ready` refuses a worker that registered in another profile. Nothing
+    goes to stdout, and stderr names the profile found and says to close.
+  - P3: the right profile passes.
+  - P4: a stale record under the same pid, with another `sessionId`, doesn't count.
+  - P5, P6: a symlinked, shared `sessions/` lets the worker's environment decide.
+  - P7: with no request there is no check.
+  - P8: `ready --config-dir` is validated like spawn's.
 
 **Mutations.** Each fix was reverted on its own, and each reversion fails its case:
 
@@ -3484,6 +3494,12 @@ caller. Nothing is placed and no worker starts.
 | no `--env` on herdr placement | G10, D herdr placement ×4 |
 | no `agent_pane_busy` retry | R6d, R6f |
 | herdr error read from stdout only | R6d, R6f |
+| `ready`'s profile check deleted | P2, P4, P5 |
+| profile check inverted | P2–P6 |
+| profile matched on pid alone | P4 |
+| shared `sessions/` decided by registry | P5 |
+| spawn records no profile | P1 |
+| profile checked only with `ready --config-dir` | P2, P4, P5 |
 | no live-carrier check | R8 |
 | no name re-check under the append lock | R9 |
 
@@ -3520,7 +3536,7 @@ pane, so the caller's pane was synthetic and everything below it was real herdr:
 - `close`: nothing carried the minted id afterwards.
 
 The first attempt found the `agent_pane_busy` race (R6d). `spawn --config-dir`
-launched, and `ready --config-dir` refused: this machine's `.zshrc` hook resets
+launched, and `ready` refused it: this machine's `.zshrc` hook resets
 `CLAUDE_CONFIG_DIR` by directory (see `herdr.md` §3). What was not run: a
 non-default profile end to end in a shell with no such hook, herdr other than 0.8.0,
 a herdr server not started from cmux, and Linux.

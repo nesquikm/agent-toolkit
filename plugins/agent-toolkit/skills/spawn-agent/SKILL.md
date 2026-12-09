@@ -2481,8 +2481,9 @@ python3 "$A" close  <name> [--busy-ok]
   `~/.claude-*`, or `CLAUDE_CONFIG_DIR`), since nothing could find the worker
   otherwise. On herdr the profile rides on the worker's tab (`tab create --env`),
   because `herdr agent start` passes no environment of its own (#43). The pane
-  shell's startup files run after that and may reset it, so give `ready` the same
-  `--config-dir`: it then refuses unless the worker registered under that profile.
+  shell's startup files run after that and may reset it. So `spawn` records the
+  requested profile, and `ready` refuses, before its success line, unless the worker
+  registered under it. `ready --config-dir` overrides the recorded profile.
 - **ready** stops at once on an `owned.py` refusal (exit 2 or higher) rather than
   waiting it out, and exits 3 when the worker never registers.
 - **key** and **answer** require `owned.py` to answer 0 first, so the `.owner`

@@ -13,6 +13,7 @@ orphan. Run it from inside a Claude Code session: the ledger cases need me.py to
 name the caller. Exit 0 only if every case passes.
 """
 import atexit
+import glob
 import importlib.util
 import json
 import os
@@ -350,6 +351,10 @@ if a[:2] == ["pane", "get"]:
     tab = st["tabs"].get(a[2])
     if tab is None: print(json.dumps({"error": {"code": "pane_not_found"}})); sys.exit(1)
     print(json.dumps({"result": {"pane": {"pane_id": a[2], "tab_id": tab}}, "type": "pane_info"}))
+elif a[:2] == ["tab", "create"]:
+    print(json.dumps({"result": {"root_pane": {"pane_id": "w9:p5", "terminal_id": "t5"}, "tab": {"tab_id": "w9:t5"}}}))
+elif a[:2] == ["agent", "get"]:
+    print(json.dumps({"error": {"code": "agent_not_found"}}), file=sys.stderr); sys.exit(1)
 elif a[:2] == ["agent", "start"]:
     n = st.get("starts", 0) + 1
     st["starts"] = n
@@ -416,19 +421,6 @@ rc, out, err = py("import atk\ntry:\n    atk.pin_pid(%r, 'w1', '')\nexcept atk.R
 check("R7 ready: an empty pid is refused and the row keeps '-'",
       out.startswith("refused") and open(LED2).read().split("\t")[5] == "-", out + err)
 
-# 7b. ready --config-dir: the worker must have registered under THAT profile. A shell
-# startup file can rewrite CLAUDE_CONFIG_DIR after the tab's --env set it (measured
-# 2026-12-09: a chpwd/startup hook choosing the profile by directory), and the
-# registry lookups sweep every profile, so `ready` alone would call it a success.
-pa, pb = os.path.join(tmp, "prof-a"), os.path.join(tmp, "prof-b")
-for d in (pa, pb):
-    os.makedirs(os.path.join(d, "sessions"))
-open(os.path.join(pb, "sessions", "4242.json"), "w").write("{}")
-rc, out, err = py("import atk, json\nprint(json.dumps([atk.profile_of('4242', [%r, %r]), atk.profile_of('4243', [%r, %r])]))"
-                  % (pa, pb, pa, pb))
-check("R7b ready --config-dir: the profile a pid registered under is found, or none",
-      rc == 0 and json.loads(out) == [os.path.realpath(pb), None], out + err)
-
 # 8. close refuses an unregistered worker that is still alive
 me = subprocess.run([sys.executable, os.path.join(SK, "lib", "me.py"), "sessionId"],
                     capture_output=True, text=True).stdout.strip()
@@ -440,6 +432,89 @@ open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
 rc, out, err = atk("close", "w8")
 check("R8 close: alive but unregistered -> refused without --busy-ok",
       bool(me) and rc == 1 and "not registered" in err and carrier.poll() is None, err or out)
+
+# 8b. A requested profile is checked by `ready` itself, every time (#43, #48 review).
+# On herdr the profile rides on the tab's --env, and the pane shell's startup files
+# run after that and may reset CLAUDE_CONFIG_DIR. The registry lookups sweep every
+# profile, so without this a worker in the wrong profile reads as ready.
+#   P1     spawn records the profile it was asked for, beside the run's events
+#   P2-P3  plain `ready` refuses a worker that registered elsewhere, before any
+#          success line, and says what to do; passes the right one
+#   P4     a stale record left in the wanted profile under the same pid does not count
+#   P5-P6  a shared (symlinked) sessions/ cannot tell profiles apart, so the
+#          worker's own environment decides
+#   P7-P8  no request -> no check; `ready --config-dir` is validated like spawn's
+pa, pb, pc = (os.path.join(tmp, "prof-" + x) for x in "abc")
+for d in (pa, pb):
+    os.makedirs(os.path.join(d, "sessions"))
+os.makedirs(pc)
+os.symlink(os.path.join(pb, "sessions"), os.path.join(pc, "sessions"))
+roots = "%s:%s:%s" % (pa, pb, pc)
+
+stf = os.path.join(tmp, "herdr-spawn.json")
+json.dump({"tabs": {}}, open(stf, "w"))
+repo5 = os.path.join(tmp, "repo5")
+os.makedirs(os.path.join(repo5, ".git"))
+rc, out, err = atk("spawn", "w5", repo5, "--config-dir", pa, CLAUDE_CONFIG_DIR=roots,
+                   HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                   FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+sid5 = out.split()[2] if rc == 0 and len(out.split()) == 3 else ""
+pf = os.path.join(tmp, "spawn-agent", "w9-p1.events", sid5 + ".profile")
+check("P1 spawn --config-dir records the profile as <events>/<sid>.profile",
+      bool(sid5) and os.path.exists(pf) and open(pf).read().strip() == os.path.realpath(pa), (rc, out, err))
+
+SID9 = "33333333-3333-4333-8333-333333333333"
+
+
+def ready_case(rec_in, want=None, carrier_cfg=None, stale_in=None, flag=None):
+    """One `atk ready` against a fake registry: a live carrier whose record sits in
+    rec_in's sessions/, and (want) a requested profile recorded the way spawn does."""
+    for d in (pa, pb):
+        for f in glob.glob(os.path.join(d, "sessions", "*.json")):
+            os.remove(f)
+    evd = os.path.splitext(LED2)[0] + ".events"
+    shutil.rmtree(evd, ignore_errors=True)
+    cenv = dict(os.environ)
+    cenv.pop("CLAUDE_CONFIG_DIR", None)
+    if carrier_cfg:
+        cenv["CLAUDE_CONFIG_DIR"] = carrier_cfg
+    c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], env=cenv)
+    procs.append(c)
+    rec = {"pid": c.pid, "name": "w9", "sessionId": SID9, "messagingSocketPath": "/tmp/none.sock",
+           "cwd": "/x", "status": "idle"}
+    json.dump(rec, open(os.path.join(rec_in, "sessions", "%d.json" % c.pid), "w"))
+    if stale_in:
+        json.dump(dict(rec, sessionId="44444444-4444-4444-8444-444444444444", name="old"),
+                  open(os.path.join(stale_in, "sessions", "%d.json" % c.pid), "w"))
+    open(LED2, "w").write("w9\tSURF\tPANE\tspawned\t%s\t-\tcmux\n" % SID9)
+    open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
+    if want:
+        os.makedirs(evd, mode=0o700)
+        open(os.path.join(evd, SID9 + ".profile"), "w").write(os.path.realpath(want) + "\n")
+    rc, out, err = atk("ready", "w9", "--timeout", "3", *(["--config-dir", flag] if flag else []),
+                       CLAUDE_CONFIG_DIR=roots)
+    c.kill()
+    c.wait()
+    return rc, out, err
+
+
+rc, out, err = ready_case(pb, want=pa)
+check("P2 spawn asked for A, the worker registered in B -> plain ready refuses, no success line, says close",
+      rc == 1 and "pid=" not in out and os.path.realpath(pb) in err and "close" in err, (rc, out, err))
+rc, out, err = ready_case(pa, want=pa)
+check("P3 the worker registered in A -> ready passes", rc == 0 and "pid=" in out, (rc, out, err))
+rc, out, err = ready_case(pb, want=pa, stale_in=pa)
+check("P4 a stale same-pid record in A (another sessionId) does not make B pass", rc == 1 and "pid=" not in out,
+      (rc, out, err))
+rc, out, err = ready_case(pb, want=pc, carrier_cfg=pb)
+check("P5 C's sessions/ is B's: the worker's env says B -> refused", rc == 1 and "pid=" not in out, (rc, out, err))
+rc, out, err = ready_case(pb, want=pc, carrier_cfg=pc)
+check("P6 C's sessions/ is B's: the worker's env says C -> passes", rc == 0 and "pid=" in out, (rc, out, err))
+rc, out, err = ready_case(pb)
+check("P7 no profile requested -> no profile check", rc == 0 and "pid=" in out, (rc, out, err))
+rc, out, err = ready_case(pa, flag=os.path.join(tmp, "no-such-profile"))
+check("P8 ready --config-dir that does not exist -> refused like spawn's", rc == 1 and "does not exist" in err,
+      (rc, out, err))
 
 # c. a name appended under the lock is never appended twice
 LED4 = os.path.join(tmp, "dup", "led.tsv")

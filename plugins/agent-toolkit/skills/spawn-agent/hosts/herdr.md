@@ -173,11 +173,18 @@ picks the profile by directory, set or unset on start and on every `cd`, runs af
 and wins. Measured 2026-12-09 on the machine this was written on: `--env` reached the
 shell (a neighbouring `--env CLAUDE_CONFIG_DIRX=2` arrived intact), the `.zshrc`
 hook then unset `CLAUDE_CONFIG_DIR`, and the worker registered under `~/.claude`.
-Readiness alone doesn't catch this, because the lookups sweep every profile and find
-the worker wherever it landed. So pass the same flag to readiness:
-`atk.py ready <name> --config-dir "$CFG"` refuses, naming the profile it actually
-found, when the worker's registry record is not under `$CFG`. By hand: after
-readiness, `<CFG>/sessions/<pid>.json` must exist. cmux has no such gap, because its
+Readiness alone wouldn't catch this, because the lookups sweep every profile and
+find the worker wherever it landed. So `atk.py spawn --config-dir` records the
+profile it was asked for, as `<sid>.profile` in the run's `.events` directory, and
+`atk.py ready` checks it every time, with no flag repeated. If the worker's registry
+record (matched on the minted session id, not the pid alone) is not under that
+profile, `ready` refuses before printing anything and names the profile it did find.
+Then close the worker (`atk.py close <name>`) and spawn again from a shell whose
+startup doesn't override `CLAUDE_CONFIG_DIR`, or fix that hook. Where two profiles
+share one `sessions/` directory through a symlink, the registry can't tell them
+apart, so the worker's own environment (`ps eww <pid>`) decides. By hand: after
+readiness, `<CFG>/sessions/<pid>.json` must exist and carry the minted
+`sessionId`. cmux has no such gap, because its
 line sets the variable on the `claude` command itself, after the `cd`.
 
 The variables belong to the pane's shell, not to the worker alone. After the worker

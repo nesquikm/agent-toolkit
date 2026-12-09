@@ -27,10 +27,12 @@ import argparse
 import contextlib
 import fcntl
 import glob
+import json
 import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -181,19 +183,23 @@ def check_spawn_args(a, b):
         root = real(a.root)
         if not (repo == root or repo.startswith(root.rstrip("/") + "/")):
             raise Refuse("REPO %s is outside --root %s" % (repo, root))
-    cfg = None
-    if a.config_dir:
-        if UNSAFE_PATH.search(a.config_dir):
-            raise Refuse("bad --config-dir %r" % a.config_dir)
-        cfg = real(a.config_dir)
-        if UNSAFE_PATH.search(cfg):
-            raise Refuse("--config-dir resolves to an unsafe path %r" % cfg)
-        if not os.path.isdir(cfg):
-            raise Refuse("--config-dir %s does not exist" % cfg)
-        if cfg not in swept_profiles():
-            raise Refuse("--config-dir %s is not a profile the registry lookups sweep "
-                         "(~/.claude, ~/.claude-*, or CLAUDE_CONFIG_DIR); nothing could find the worker" % cfg)
+    cfg = check_profile(a.config_dir) if a.config_dir else None
     return repo, cfg
+
+
+def check_profile(path):
+    """A --config-dir, for spawn and for ready alike: safe to type, real, swept."""
+    if UNSAFE_PATH.search(path):
+        raise Refuse("bad --config-dir %r" % path)
+    cfg = real(path)
+    if UNSAFE_PATH.search(cfg):
+        raise Refuse("--config-dir resolves to an unsafe path %r" % cfg)
+    if not os.path.isdir(cfg):
+        raise Refuse("--config-dir %s does not exist" % cfg)
+    if cfg not in swept_profiles():
+        raise Refuse("--config-dir %s is not a profile the registry lookups sweep "
+                     "(~/.claude, ~/.claude-*, or CLAUDE_CONFIG_DIR); nothing could find the worker" % cfg)
+    return cfg
 
 
 def claim_ledger(ledger, write):
@@ -278,6 +284,8 @@ def cmd_spawn(a):
             print(shlex.join(["herdr", "agent", "start", a.name, "--kind", "claude", "--pane", "<l1>", "--"]
                              + b.launch_args(a.name, sid, extra, env)))
         return 0
+    if cfg:
+        record_profile(ledger, sid, cfg)  # ready checks the worker landed there
     l1, l2 = b.place(rows, repo, a.name, env)
     # The row is on disk before anything is launched, so a crash between here and
     # readiness still leaves a slot this run can find and close.
@@ -313,7 +321,9 @@ def pin_pid(ledger, name, pid):
 def cmd_ready(a):
     b = host()
     ledger = ledger_path(b)
-    row_for(ledger, a.name)
+    sid = row_for(ledger, a.name)[4]
+    # The profile spawn was asked for, as spawn recorded it; --config-dir overrides.
+    want = check_profile(a.config_dir) if a.config_dir else requested_profile(ledger, sid)
     end = time.monotonic() + a.timeout
     while True:
         rc, addr, err = owned(ledger, a.name)
@@ -326,28 +336,84 @@ def cmd_ready(a):
             return 3
         time.sleep(1)
     rc, pid, err = owned(ledger, a.name, "pid")
-    pin_pid(ledger, a.name, pid if rc == 0 else "")
-    _, cwd, _ = owned(ledger, a.name, "cwd")
-    print("%s pid=%s %s cwd=%s" % (a.name, pid, addr, cwd))
-    if a.config_dir:
+    pin_pid(ledger, a.name, pid if rc == 0 else "")  # before any refusal: close needs it
+    if want:
         # The lookups sweep every profile, so a worker that landed in the wrong one
         # still registers. On herdr the profile rides on the tab's --env, and the
         # pane's shell startup files run after that and may set or unset
         # CLAUDE_CONFIG_DIR by directory (measured 2026-12-09, #43).
-        want = real(a.config_dir)
-        got = profile_of(pid, [want] + sorted(swept_profiles()))
+        got = profile_of(pid, sid, want)
         if got != want:
-            raise Refuse("%s registered under %s, not --config-dir %s: something between the launch and "
-                         "claude reset CLAUDE_CONFIG_DIR (on herdr, the pane shell's startup files)"
-                         % (a.name, got or "no swept profile", want))
+            raise Refuse("%s registered under %s, not the requested profile %s: something between the launch "
+                         "and claude reset CLAUDE_CONFIG_DIR (on herdr: the pane shell's startup files). Next: "
+                         "`atk.py close %s`, then spawn again from a shell whose startup does not override "
+                         "CLAUDE_CONFIG_DIR, or fix that hook" % (a.name, got or "no profile that can be proven", want, a.name))
+    _, cwd, _ = owned(ledger, a.name, "cwd")
+    print("%s pid=%s %s cwd=%s" % (a.name, pid, addr, cwd))
     return 0
 
 
-def profile_of(pid, profiles):
-    """The profile whose sessions/ holds <pid>.json, or None."""
+def profile_path(ledger, sid):
+    """Where spawn records a requested profile: beside the run's question events,
+    so teardown's `rm -rf <slot>.events` takes it too. Nothing else globs there."""
+    return os.path.join(events_path(ledger), sid.lower() + ".profile")
+
+
+def record_profile(ledger, sid, cfg):
+    root = events_path(ledger)
+    try:
+        os.mkdir(root, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise Refuse("%s is not a directory of ours; not recording the profile there" % root)
+    with open(profile_path(ledger, sid), "w") as fh:
+        fh.write(cfg + "\n")
+
+
+def requested_profile(ledger, sid):
+    try:
+        return open(profile_path(ledger, sid)).read().strip() or None
+    except OSError:
+        return None
+
+
+def env_profile(pid):
+    """The CLAUDE_CONFIG_DIR a process was started with, read from `ps eww`; the
+    default ~/.claude when it has none; None when its environment can't be read."""
+    p = run(["ps", "eww", "-o", "command=", "-p", str(pid)])
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    for tok in p.stdout.split():
+        if tok.startswith("CLAUDE_CONFIG_DIR="):
+            return real(tok.partition("=")[2])
+    return real("~/.claude")
+
+
+def profile_of(pid, sid, want):
+    """The profile the worker (pid, minted sid) provably registered under, or None.
+
+    A record counts only when its sessionId is the minted one, so a stale record a
+    killed session left under a reused pid does not (#48 review). And when want's
+    sessions/ is the same directory as another profile's (a symlinked layout, which
+    owned.py's live_records names), the registry cannot tell the two apart, so the
+    worker's own environment decides."""
+    want = real(want)
+    profiles = [want] + sorted(d for d in swept_profiles() if d != want)
     for d in profiles:
-        if pid and os.path.exists(os.path.join(d, "sessions", "%s.json" % pid)):
-            return real(d)
+        try:
+            rec = json.load(open(os.path.join(d, "sessions", "%s.json" % pid)))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or str(rec.get("sessionId") or "").lower() != sid.lower():
+            continue
+        if d != want:
+            return d
+        mine = real(os.path.join(want, "sessions"))
+        if any(real(os.path.join(o, "sessions")) == mine for o in profiles[1:]):
+            return env_profile(pid)
+        return want
     return None
 
 
