@@ -184,7 +184,9 @@ the profile it did find. Then close the worker (`atk.py close <name>`) and spawn
 again from a shell whose startup doesn't override `CLAUDE_CONFIG_DIR`, or fix that
 hook. An empty or garbled record is refused too. Only a *missing* record passes,
 with a notice: since `spawn` writes it before the ledger row exists, a missing
-record means a row spawned by hand or by an older `atk.py`. Where two profiles share
+record means a row spawned by hand or by an older `atk.py`. A record deleted from a
+row this version spawned looks the same, and nothing on disk can tell the two
+apart, but the directory is 0700 and ours, so only this user can delete it. Where two profiles share
 one `sessions/` directory through a symlink, the registry can't tell them apart, so
 the worker's own environment decides. It is read whole from the kernel
 (`/proc/<pid>/environ`, or macOS `kern.procargs2`), never from `ps eww`, which cuts
