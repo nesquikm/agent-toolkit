@@ -1619,6 +1619,16 @@ def asked_at(qid, ev_open, mark):
     return time.time() - age if age > 0 else None
 
 
+def reminder_asked(qid, ev_open, mark, printed):
+    """The asked time a wait's reminders repeat. When the events printed this
+    wait's ASK before the transcript showed the call (qid unknown), that ASK's
+    own stamp, still open: re-deriving it from the registry's mark, written about
+    10 ms after the hook, can land a second later than the ASK (#49 review)."""
+    if qid is None and printed and printed[0] in ev_open:
+        return printed[1]
+    return asked_at(qid, ev_open, mark)
+
+
 def emit(line, suffix):
     """Print a line and its worker-derived suffix — or, if the suffix cannot be
     printed, the line alone. The same net GATE has: a hint may add to a line,
@@ -1716,6 +1726,9 @@ def main():
     # registry write newer than a pre (event_floor). A pre older than it is dead.
     ev_root = events_dir(ledger)
     ev_cache, ev_said, ev_idle = {}, {}, {}
+    # name -> (id, t) of the last ASK the events printed, so the reminder for that
+    # wait repeats the stamp the ASK carried (see the reminders block).
+    ev_asked = {}
     warned_hookless = False
     misses = {}
     paths = {}  # registry file -> its name, so a torn read is still attributable
@@ -1800,6 +1813,7 @@ def main():
                 # poll could sample past (#40). One per id, never again.
                 said.update(fresh_ids)
                 h = ev_open[fresh_ids[0]][1]
+                ev_asked[name] = (fresh_ids[0], ev_open[fresh_ids[0]][0])
                 emit(f"ASK  {name}{stamp(ev_open[fresh_ids[0]][0])}", f' -- "{h}"' if h else "")
             qid, asked, hint, tools = None, (), None, ()
             if state == "ask":
@@ -1932,7 +1946,7 @@ def main():
                 reminders[name] = {
                     "state": state,
                     "start": tick - wait_age(mark),
-                    "asked": asked_at(qid, ev_open, mark),
+                    "asked": reminder_asked(qid, ev_open, mark, ev_asked.get(name)),
                     "next": tick + remind,
                     "step": remind,
                 }
