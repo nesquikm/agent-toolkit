@@ -174,16 +174,22 @@ and wins. Measured 2026-12-09 on the machine this was written on: `--env` reache
 shell (a neighbouring `--env CLAUDE_CONFIG_DIRX=2` arrived intact), the `.zshrc`
 hook then unset `CLAUDE_CONFIG_DIR`, and the worker registered under `~/.claude`.
 Readiness alone wouldn't catch this, because the lookups sweep every profile and
-find the worker wherever it landed. So `atk.py spawn --config-dir` records the
-profile it was asked for, as `<sid>.profile` in the run's `.events` directory, and
-`atk.py ready` checks it every time, with no flag repeated. If the worker's registry
-record (matched on the minted session id, not the pid alone) is not under that
-profile, `ready` refuses before printing anything and names the profile it did find.
-Then close the worker (`atk.py close <name>`) and spawn again from a shell whose
-startup doesn't override `CLAUDE_CONFIG_DIR`, or fix that hook. Where two profiles
-share one `sessions/` directory through a symlink, the registry can't tell them
-apart, so the worker's own environment (`ps eww <pid>`) decides. By hand: after
-readiness, `<CFG>/sessions/<pid>.json` must exist and carry the minted
+find the worker wherever it landed. So `atk.py spawn` records the profile it was
+asked for, as `<sid>.profile` in the run's `.events` directory. It writes one for every
+spawn, `-` when no profile was asked for, before the slot is placed, with mode 0600
+and through no symlink. `atk.py ready` checks it every time, with no flag repeated.
+If the worker's registry record (matched on the minted session id, not the pid
+alone) is not under that profile, `ready` refuses before printing anything and names
+the profile it did find. Then close the worker (`atk.py close <name>`) and spawn
+again from a shell whose startup doesn't override `CLAUDE_CONFIG_DIR`, or fix that
+hook. An empty or garbled record is refused too. Only a *missing* record passes,
+with a notice: since `spawn` writes it before the ledger row exists, a missing
+record means a row spawned by hand or by an older `atk.py`. Where two profiles share
+one `sessions/` directory through a symlink, the registry can't tell them apart, so
+the worker's own environment decides. It is read whole from the kernel
+(`/proc/<pid>/environ`, or macOS `kern.procargs2`), never from `ps eww`, which cuts
+values at spaces. An environment that can't be read is a refusal, not a guess. By
+hand: after readiness, `<CFG>/sessions/<pid>.json` must exist and carry the minted
 `sessionId`. cmux has no such gap, because its
 line sets the variable on the `claude` command itself, after the `cd`.
 

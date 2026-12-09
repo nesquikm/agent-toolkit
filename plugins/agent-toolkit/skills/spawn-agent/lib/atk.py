@@ -284,8 +284,7 @@ def cmd_spawn(a):
             print(shlex.join(["herdr", "agent", "start", a.name, "--kind", "claude", "--pane", "<l1>", "--"]
                              + b.launch_args(a.name, sid, extra, env)))
         return 0
-    if cfg:
-        record_profile(ledger, sid, cfg)  # ready checks the worker landed there
+    record_profile(ledger, sid, cfg or NO_PROFILE)  # ready checks the worker landed there
     l1, l2 = b.place(rows, repo, a.name, env)
     # The row is on disk before anything is launched, so a crash between here and
     # readiness still leaves a slot this run can find and close.
@@ -323,7 +322,7 @@ def cmd_ready(a):
     ledger = ledger_path(b)
     sid = row_for(ledger, a.name)[4]
     # The profile spawn was asked for, as spawn recorded it; --config-dir overrides.
-    want = check_profile(a.config_dir) if a.config_dir else requested_profile(ledger, sid)
+    want = check_profile(a.config_dir) if a.config_dir else requested_profile(ledger, sid, a.name)
     end = time.monotonic() + a.timeout
     while True:
         rc, addr, err = owned(ledger, a.name)
@@ -342,24 +341,36 @@ def cmd_ready(a):
         # still registers. On herdr the profile rides on the tab's --env, and the
         # pane's shell startup files run after that and may set or unset
         # CLAUDE_CONFIG_DIR by directory (measured 2026-12-09, #43).
-        got = profile_of(pid, sid, want)
+        got, why = profile_of(pid, sid, want)
         if got != want:
-            raise Refuse("%s registered under %s, not the requested profile %s: something between the launch "
-                         "and claude reset CLAUDE_CONFIG_DIR (on herdr: the pane shell's startup files). Next: "
-                         "`atk.py close %s`, then spawn again from a shell whose startup does not override "
-                         "CLAUDE_CONFIG_DIR, or fix that hook" % (a.name, got or "no profile that can be proven", want, a.name))
+            raise Refuse("%s: %s, not the requested profile %s. Next: `atk.py close %s`, then spawn again "
+                         "from a shell whose startup does not override CLAUDE_CONFIG_DIR, or fix that hook"
+                         % (a.name, why, want, a.name))
     _, cwd, _ = owned(ledger, a.name, "cwd")
     print("%s pid=%s %s cwd=%s" % (a.name, pid, addr, cwd))
     return 0
 
 
+NO_PROFILE = "-"
+
+
 def profile_path(ledger, sid):
-    """Where spawn records a requested profile: beside the run's question events,
-    so teardown's `rm -rf <slot>.events` takes it too. Nothing else globs there."""
+    """Where spawn records the profile it was asked for: beside the run's question
+    events, so teardown's `rm -rf <slot>.events` takes it too. Nothing else globs
+    there; the watcher opens <sid>.jsonl by name."""
     return os.path.join(events_path(ledger), sid.lower() + ".profile")
 
 
 def record_profile(ledger, sid, cfg):
+    """Written for EVERY spawn -- the profile, or NO_PROFILE when none was asked
+    for -- and before the slot is placed or the row appended. So a row this version
+    spawned always has one, and a missing sidecar marks a row spawned by hand (the
+    host files' fences) or by an atk.py from before sidecars existed.
+
+    Written the way worker-event.py writes into the same directory: a directory
+    that is ours, mode 0600, never through a symlink. A temp file opened O_EXCL |
+    O_NOFOLLOW and renamed over the name, so a planted link is replaced rather than
+    followed, and no reader ever sees the file half-written or empty."""
     root = events_path(ledger)
     try:
         os.mkdir(root, 0o700)
@@ -368,37 +379,105 @@ def record_profile(ledger, sid, cfg):
     st = os.lstat(root)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise Refuse("%s is not a directory of ours; not recording the profile there" % root)
-    with open(profile_path(ledger, sid), "w") as fh:
-        fh.write(cfg + "\n")
-
-
-def requested_profile(ledger, sid):
+    path = profile_path(ledger, sid)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        return open(profile_path(ledger, sid)).read().strip() or None
-    except OSError:
+        os.write(fd, (cfg + "\n").encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def requested_profile(ledger, sid, name):
+    """The profile to check, or None for no check. NO_PROFILE means none was asked
+    for. No file at all is a row from before sidecars, or spawned by hand: passed,
+    with a notice. Anything else that is not an absolute path -- empty, garbled,
+    unreadable, a symlink -- is refused rather than read as 'no profile'."""
+    path = profile_path(ledger, sid)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        say("atk ready: no profile record for %s (spawned by hand, or by an atk.py from before profile "
+            "records); its profile is not checked" % name)
         return None
+    except OSError as e:
+        raise Refuse("cannot read %s's profile record %s (%s); not calling it ready" % (name, path, e))
+    try:
+        val = os.read(fd, 4096).decode(errors="replace").strip()
+    finally:
+        os.close(fd)
+    if val == NO_PROFILE:
+        return None
+    if not val.startswith("/"):
+        raise Refuse("%s's profile record %s holds %r, neither %r nor a profile path; not calling it ready"
+                     % (name, path, val[:80], NO_PROFILE))
+    return val
+
+
+def process_env(pid):
+    """A process's environment as a dict, read whole from the kernel, or None when
+    it can't be read (another user's process, a gone pid, an unsupported OS).
+    `ps eww` won't do: it joins argv and the environment with spaces, so a value
+    with a space is cut and an argv word shaped like KEY=VALUE reads as a variable.
+    Linux: /proc/<pid>/environ. macOS: sysctl kern.procargs2, whose layout is argc,
+    the exec path, then argv and the environment as NUL-terminated strings."""
+    try:
+        if sys.platform.startswith("linux"):
+            with open("/proc/%d/environ" % int(pid), "rb") as fh:
+                items = fh.read().split(b"\0")
+        elif sys.platform == "darwin":
+            import ctypes
+            import ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+            mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or not size.value:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return None
+            raw = buf.raw[:size.value]
+            argc = int.from_bytes(raw[:4], sys.byteorder)
+            rest = raw[4:]
+            end = rest.find(b"\0")  # the exec path, then NUL padding
+            if end < 0:
+                return None
+            rest = rest[end:].lstrip(b"\0")
+            items = rest.split(b"\0")[argc:]  # skip argv
+        else:
+            return None
+    except (OSError, ValueError):
+        return None
+    env = {}
+    for it in items:
+        if not it:
+            break  # the environment ends at the first empty string
+        k, eq, v = it.decode(errors="replace").partition("=")
+        if eq:
+            env[k] = v
+    return env or None
 
 
 def env_profile(pid):
-    """The CLAUDE_CONFIG_DIR a process was started with, read from `ps eww`; the
-    default ~/.claude when it has none; None when its environment can't be read."""
-    p = run(["ps", "eww", "-o", "command=", "-p", str(pid)])
-    if p.returncode != 0 or not p.stdout.strip():
+    """The CLAUDE_CONFIG_DIR a process was started with: its value, the default
+    ~/.claude when the environment is readable and has none, or None when the
+    environment can't be read at all (never a guess)."""
+    env = process_env(pid)
+    if env is None:
         return None
-    for tok in p.stdout.split():
-        if tok.startswith("CLAUDE_CONFIG_DIR="):
-            return real(tok.partition("=")[2])
-    return real("~/.claude")
+    return real(env.get("CLAUDE_CONFIG_DIR") or "~/.claude")
 
 
 def profile_of(pid, sid, want):
-    """The profile the worker (pid, minted sid) provably registered under, or None.
+    """(the profile the worker -- pid, minted sid -- provably registered under, or
+    None; why, in words for a refusal).
 
     A record counts only when its sessionId is the minted one, so a stale record a
     killed session left under a reused pid does not (#48 review). And when want's
     sessions/ is the same directory as another profile's (a symlinked layout, which
     owned.py's live_records names), the registry cannot tell the two apart, so the
-    worker's own environment decides."""
+    worker's own environment decides; one that can't be read proves nothing."""
     want = real(want)
     profiles = [want] + sorted(d for d in swept_profiles() if d != want)
     for d in profiles:
@@ -409,12 +488,16 @@ def profile_of(pid, sid, want):
         if not isinstance(rec, dict) or str(rec.get("sessionId") or "").lower() != sid.lower():
             continue
         if d != want:
-            return d
+            return d, "registered under %s (the pane shell's startup files may have reset CLAUDE_CONFIG_DIR)" % d
         mine = real(os.path.join(want, "sessions"))
         if any(real(os.path.join(o, "sessions")) == mine for o in profiles[1:]):
-            return env_profile(pid)
-        return want
-    return None
+            env = env_profile(pid)
+            if env is None:
+                return None, ("%s's sessions/ is shared with another profile, and the worker's environment "
+                              "can't be read to tell which one it is in" % want)
+            return env, "the worker's environment says CLAUDE_CONFIG_DIR=%s" % env
+        return want, ""
+    return None, "no profile holds a registry record for pid %s with the minted session id" % pid
 
 
 # --- key / answer ---------------------------------------------------------------

@@ -466,7 +466,7 @@ check("P1 spawn --config-dir records the profile as <events>/<sid>.profile",
 SID9 = "33333333-3333-4333-8333-333333333333"
 
 
-def ready_case(rec_in, want=None, carrier_cfg=None, stale_in=None, flag=None):
+def ready_case(rec_in, want=None, carrier_cfg=None, stale_in=None, flag=None, raw=None):
     """One `atk ready` against a fake registry: a live carrier whose record sits in
     rec_in's sessions/, and (want) a requested profile recorded the way spawn does."""
     for d in (pa, pb):
@@ -488,9 +488,10 @@ def ready_case(rec_in, want=None, carrier_cfg=None, stale_in=None, flag=None):
                   open(os.path.join(stale_in, "sessions", "%d.json" % c.pid), "w"))
     open(LED2, "w").write("w9\tSURF\tPANE\tspawned\t%s\t-\tcmux\n" % SID9)
     open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
-    if want:
+    if want or raw is not None:
         os.makedirs(evd, mode=0o700)
-        open(os.path.join(evd, SID9 + ".profile"), "w").write(os.path.realpath(want) + "\n")
+        open(os.path.join(evd, SID9 + ".profile"), "w").write(
+            raw if raw is not None else os.path.realpath(want) + "\n")
     rc, out, err = atk("ready", "w9", "--timeout", "3", *(["--config-dir", flag] if flag else []),
                        CLAUDE_CONFIG_DIR=roots)
     c.kill()
@@ -510,11 +511,77 @@ rc, out, err = ready_case(pb, want=pc, carrier_cfg=pb)
 check("P5 C's sessions/ is B's: the worker's env says B -> refused", rc == 1 and "pid=" not in out, (rc, out, err))
 rc, out, err = ready_case(pb, want=pc, carrier_cfg=pc)
 check("P6 C's sessions/ is B's: the worker's env says C -> passes", rc == 0 and "pid=" in out, (rc, out, err))
+rc, out, err = ready_case(pb, raw="-\n")
+check("P7 spawn recorded '-' (no profile requested) -> no check, no notice", rc == 0 and "pid=" in out and not err,
+      (rc, out, err))
 rc, out, err = ready_case(pb)
-check("P7 no profile requested -> no profile check", rc == 0 and "pid=" in out, (rc, out, err))
+check("P7b no sidecar at all (a hand-spawned or pre-sidecar row) -> passes, with a notice on stderr",
+      rc == 0 and "pid=" in out and "not checked" in err, (rc, out, err))
+rc, out, err = ready_case(pb, raw="")
+check("P7c an empty sidecar -> refused, not read as 'no profile'", rc == 1 and "pid=" not in out, (rc, out, err))
+rc, out, err = ready_case(pb, raw="garbage\n")
+check("P7d a sidecar that is neither '-' nor an absolute path -> refused", rc == 1 and "pid=" not in out,
+      (rc, out, err))
 rc, out, err = ready_case(pa, flag=os.path.join(tmp, "no-such-profile"))
 check("P8 ready --config-dir that does not exist -> refused like spawn's", rc == 1 and "does not exist" in err,
       (rc, out, err))
+
+# 8c. Round two of #48's review.
+#   P9   the environment is read whole: a profile path with a space is one value, and
+#        an argv word shaped like CLAUDE_CONFIG_DIR= is not the environment
+#   P10  an environment that can't be read is None, never "unset, so ~/.claude"
+#   P11  the sidecar is written like worker-event.py's files: 0600, through no symlink
+#   P12  spawn with no --config-dir still records '-', so its row is told apart
+#        from a hand-spawned one
+spacey = os.path.join(tmp, "prof with space")
+os.makedirs(spacey)
+c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "CLAUDE_CONFIG_DIR=/bogus"],
+                     env=dict(os.environ, CLAUDE_CONFIG_DIR=spacey))
+procs.append(c)
+time.sleep(0.3)
+c2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "CLAUDE_CONFIG_DIR=/bogus"],
+                      env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
+procs.append(c2)
+time.sleep(0.3)
+rc, out, err = py("import atk, json\nprint(json.dumps([atk.env_profile(%d), atk.env_profile(%d), atk.env_profile(1)]))"
+                  % (c.pid, c2.pid))
+got = json.loads(out) if rc == 0 and out.strip() else None
+check("P9 a profile path with a space is read whole, and an argv word is not the environment",
+      got is not None and got[0] == os.path.realpath(spacey), (out, err))
+check("P9b unset in a readable environment -> ~/.claude, whatever the argv says",
+      got is not None and got[1] == os.path.realpath(os.path.expanduser("~/.claude")), (out, err))
+check("P10 an environment that can't be read (pid 1) -> None", got is not None and got[2] is None, (out, err))
+c.kill(); c2.kill()
+json.dump({"pid": 4242, "name": "w9", "sessionId": SID9}, open(os.path.join(pb, "sessions", "4242.json"), "w"))
+rc, out, err = py("import atk\natk.env_profile = lambda pid: None\nprint(atk.profile_of(%r, %r, %r))"
+                  % ("4242", SID9, pc), CLAUDE_CONFIG_DIR=roots)
+check("P10b shared sessions/ and an unreadable environment -> no profile proven, not a guess",
+      rc == 0 and out.strip().startswith("(None,") and "environment" in out, (out, err))
+os.remove(os.path.join(pb, "sessions", "4242.json"))
+
+led11 = os.path.join(tmp, "p11", "led.tsv")
+os.makedirs(os.path.dirname(led11))
+os.makedirs(os.path.splitext(led11)[0] + ".events", mode=0o700)
+victim = os.path.join(tmp, "p11-victim")
+open(victim, "w").write("untouched\n")
+os.symlink(victim, os.path.join(os.path.splitext(led11)[0] + ".events", SID9 + ".profile"))
+rc, out, err = py("import atk\natk.record_profile(%r, %r, %r)" % (led11, SID9, os.path.realpath(pa)))
+pf11 = os.path.join(os.path.splitext(led11)[0] + ".events", SID9 + ".profile")
+check("P11 the sidecar is 0600 and a planted symlink is replaced, never written through",
+      rc == 0 and open(victim).read() == "untouched\n" and not os.path.islink(pf11)
+      and oct(os.stat(pf11).st_mode & 0o777) == "0o600" and open(pf11).read().strip() == os.path.realpath(pa),
+      (rc, err, open(victim).read()))
+
+json.dump({"tabs": {}}, open(stf, "w"))
+repo12 = os.path.join(tmp, "repo12")
+os.makedirs(os.path.join(repo12, ".git"))
+rc, out, err = atk("spawn", "w12", repo12, CLAUDE_CONFIG_DIR=roots,
+                   HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                   FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+sid12 = out.split()[2] if rc == 0 and len(out.split()) == 3 else ""
+pf12 = os.path.join(tmp, "spawn-agent", "w9-p1.events", sid12 + ".profile")
+check("P12 spawn with no --config-dir still records '-'",
+      bool(sid12) and os.path.exists(pf12) and open(pf12).read().strip() == "-", (rc, out, err))
 
 # c. a name appended under the lock is never appended twice
 LED4 = os.path.join(tmp, "dup", "led.tsv")

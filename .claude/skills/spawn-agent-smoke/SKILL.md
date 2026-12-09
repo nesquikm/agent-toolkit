@@ -3418,7 +3418,7 @@ parser, not the feature. That contrast is the check.
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and sixty-three `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and seventy-one `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3476,8 +3476,17 @@ caller. Nothing is placed and no worker starts.
   - P3: the right profile passes.
   - P4: a stale record under the same pid, with another `sessionId`, doesn't count.
   - P5, P6: a symlinked, shared `sessions/` lets the worker's environment decide.
-  - P7: with no request there is no check.
+  - P7: a recorded `-` means no check and no notice. P7b: a missing record (a
+    hand-spawned or older row) passes with a stderr notice. P7c, P7d: an empty or
+    garbled record is refused.
   - P8: `ready --config-dir` is validated like spawn's.
+  - P9, P9b: the environment is read whole, so a profile path with a space is one
+    value, and an argv word shaped like `CLAUDE_CONFIG_DIR=` is ignored.
+  - P10, P10b: an unreadable environment (pid 1) is `None`, and in the shared layout
+    that is a refusal.
+  - P11: the record is 0600, and a symlink planted at its name is replaced, never
+    written through.
+  - P12: `spawn` without `--config-dir` records `-`.
 
 **Mutations.** Each fix was reverted on its own, and each reversion fails its case:
 
@@ -3500,6 +3509,11 @@ caller. Nothing is placed and no worker starts.
 | shared `sessions/` decided by registry | P5 |
 | spawn records no profile | P1 |
 | profile checked only with `ready --config-dir` | P2, P4, P5 |
+| environment split from `ps eww` | P9, P9b, P10 |
+| unreadable environment read as unset | P10 |
+| record written in place, not via an O_EXCL temp file | P11 |
+| empty record read as "no profile" | P7c |
+| record written only with `--config-dir` | P12 |
 | no live-carrier check | R8 |
 | no name re-check under the append lock | R9 |
 
