@@ -13,6 +13,7 @@ orphan. Run it from inside a Claude Code session: the ledger cases need me.py to
 name the caller. Exit 0 only if every case passes.
 """
 import atexit
+import glob
 import importlib.util
 import json
 import os
@@ -118,7 +119,12 @@ check("G9 --config-dir named by CLAUDE_CONFIG_DIR -> allowed, and it is on the l
       rc == 0 and ("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) in shlex.split(out), err or out)
 rc, out, err = atk("spawn", "w1", repo, "--config-dir", unswept, "--dry-run", CLAUDE_CONFIG_DIR=unswept,
                    HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9")
-check("G10 herdr + --config-dir -> refused, naming #43", rc == 1 and "#43" in err, err)
+plines = out.splitlines()
+place = shlex.split(plines[0]) if len(plines) == 2 else []
+check("G10 herdr + --config-dir -> allowed: CLAUDE_CONFIG_DIR rides on the tab's --env, never in --settings (#43)",
+      rc == 0 and ("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) in place
+      and place[place.index("CLAUDE_CONFIG_DIR=%s" % os.path.realpath(unswept)) - 1] == "--env"
+      and "--settings" not in out, err or out)
 rc, out, err = atk("spawn", "w1", repo, "--dry-run", CMUX_SURFACE_ID="")
 check("G11 no host at all -> refused", rc == 1 and "supported terminal" in err, err)
 rc, out, err = atk("bogus")
@@ -152,6 +158,7 @@ def doc_lines(path, start):
 
 cm = [l for l in doc_lines(os.path.join(hosts, "cmux.md"), "cmux send --workspace") if "claude -n" in l]
 hd = [l for l in doc_lines(os.path.join(hosts, "herdr.md"), "herdr agent start ") if "--kind claude" in l]
+tc = [l.split("$(", 1)[1].rsplit(")", 1)[0] for l in doc_lines(os.path.join(hosts, "herdr.md"), "OUT=$(herdr tab create ")]
 variants = [([], "plain"), (["--permission-mode", "manual"], "manual"),
             (["--remote-control"], "remote"), (["--permission-mode", "manual", "--remote-control"], "manual+remote")]
 events = os.path.join(tmp, "spawn-agent", SLOT + ".events")
@@ -174,8 +181,17 @@ for flags, tag in variants:
 for flags, tag in variants:
     rc, out, err = atk("spawn", "w1", repo, "--dry-run", *flags,
                        HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9")
-    got = shlex.split(out)
+    lines = out.splitlines()
+    got = shlex.split(lines[-1]) if lines else []
     ev9 = os.path.join(tmp, "spawn-agent", "w9-p1.events")
+    # The tab carries the environment (#43): `herdr agent start` passes none, but the
+    # claude it starts inherits the pane shell's, and `tab create --env` sets that.
+    wplace = shlex.split(tc[0].replace("${LEDGER%.tsv}.events", ev9).replace("$WS", "w9")
+                         .replace("$REPO", os.path.realpath(repo)).replace("$NAME", "w1")) if len(tc) == 1 else None
+    check("D herdr %s placement == herdr.md's tab create, --env included" % tag,
+          len(lines) == 2 and wplace is not None and shlex.split(lines[0]) == wplace,
+          "want: %s\ngot:  %s" % (wplace, lines[:1]))
+    check("D herdr %s launch carries no --settings" % tag, got != [] and "--settings" not in got, got)
     want = None
     for l in hd:
         has_pm, has_rc = "--permission-mode" in l, "--remote-control" in l
@@ -335,6 +351,18 @@ if a[:2] == ["pane", "get"]:
     tab = st["tabs"].get(a[2])
     if tab is None: print(json.dumps({"error": {"code": "pane_not_found"}})); sys.exit(1)
     print(json.dumps({"result": {"pane": {"pane_id": a[2], "tab_id": tab}}, "type": "pane_info"}))
+elif a[:2] == ["tab", "create"]:
+    print(json.dumps({"result": {"root_pane": {"pane_id": "w9:p5", "terminal_id": "t5"}, "tab": {"tab_id": "w9:t5"}}}))
+elif a[:2] == ["agent", "get"]:
+    print(json.dumps({"error": {"code": "agent_not_found"}}), file=sys.stderr); sys.exit(1)
+elif a[:2] == ["agent", "start"]:
+    n = st.get("starts", 0) + 1
+    st["starts"] = n
+    json.dump(st, open(os.environ["FAKE_HERDR"], "w"))
+    code = st.get("start_err") if n <= st.get("busy", 0) else None
+    # Real herdr writes its error JSON to stderr, not stdout (measured on 0.8.0).
+    if code: print(json.dumps({"error": {"code": code, "message": "x"}}), file=sys.stderr); sys.exit(1)
+    print(json.dumps({"result": {"type": "agent_started"}}))
 elif a[:2] == ["pane", "list"]:
     if st.get("garbled"): print("not json"); sys.exit(0)
     print(json.dumps({"result": {"panes": [{"pane_id": p, "tab_id": t} for p, t in st["tabs"].items()]}}))
@@ -361,6 +389,32 @@ check("R6b herdr: the user split the worker's tab -> only the worker's pane clos
 got, err = herdr_close({"w9:p1": "w9:t1", "w9:p5": "w9:t5"}, garbled=True)
 check("R6c herdr: panes cannot be counted -> only the worker's pane closes", got == ["pane close w9:p5"], (got, err))
 
+# 6d. herdr launch: a pane whose shell is still starting refuses `agent start` with
+# agent_pane_busy and starts nothing (first live run, 2026-12-09, #43). Retry that
+# one refusal briefly; never retry any other error.
+def herdr_launch(busy, err_code="agent_pane_busy", wait=None):
+    stf = os.path.join(tmp, "herdr-%d.json" % len(os.listdir(tmp)))
+    json.dump({"tabs": {}, "busy": busy, "start_err": err_code}, open(stf, "w"))
+    code = "import herdr_backend as h\n"
+    if wait is not None:
+        code += "h.START_WAIT = %r\n" % wait
+    code += ("try:\n    h.launch('w9:p5', '/r', 'w1', 'sid', [], [])\n    print('OK')\n"
+             "except h.HostError as e:\n    print('ERR', e)\n")
+    t0 = time.monotonic()
+    rc, out, err = py(code, HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                      FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+    starts = sum(1 for l in open(stf + ".log") if l.startswith("agent start")) if os.path.exists(stf + ".log") else 0
+    return out.strip(), starts, time.monotonic() - t0, err
+
+
+out, n, dt, err = herdr_launch(2)
+check("R6d herdr: agent_pane_busy twice, then ready -> launched on the 3rd try", out == "OK" and n == 3, (out, n, err))
+out, n, dt, err = herdr_launch(1, err_code="agent_not_supported")
+check("R6e herdr: any other agent start error -> no retry, refused", out.startswith("ERR") and n == 1, (out, n, err))
+out, n, dt, err = herdr_launch(10 ** 6, wait=1.0)
+check("R6f herdr: a pane that never frees -> refused once START_WAIT runs out", out.startswith("ERR") and "agent_pane_busy" in out
+      and 2 <= n and dt < 5, (out, n, dt, err))
+
 # 7. ready never pins an empty pid
 open(LED2, "w").write("w1\tSURF\tPANE\tspawned\tsid\t-\tcmux\n")
 rc, out, err = py("import atk\ntry:\n    atk.pin_pid(%r, 'w1', '')\nexcept atk.Refuse as e:\n    print('refused', e)" % LED2)
@@ -378,6 +432,156 @@ open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
 rc, out, err = atk("close", "w8")
 check("R8 close: alive but unregistered -> refused without --busy-ok",
       bool(me) and rc == 1 and "not registered" in err and carrier.poll() is None, err or out)
+
+# 8b. A requested profile is checked by `ready` itself, every time (#43, #48 review).
+# On herdr the profile rides on the tab's --env, and the pane shell's startup files
+# run after that and may reset CLAUDE_CONFIG_DIR. The registry lookups sweep every
+# profile, so without this a worker in the wrong profile reads as ready.
+#   P1     spawn records the profile it was asked for, beside the run's events
+#   P2-P3  plain `ready` refuses a worker that registered elsewhere, before any
+#          success line, and says what to do; passes the right one
+#   P4     a stale record left in the wanted profile under the same pid does not count
+#   P5-P6  a shared (symlinked) sessions/ cannot tell profiles apart, so the
+#          worker's own environment decides
+#   P7-P8  no request -> no check; `ready --config-dir` is validated like spawn's
+pa, pb, pc = (os.path.join(tmp, "prof-" + x) for x in "abc")
+for d in (pa, pb):
+    os.makedirs(os.path.join(d, "sessions"))
+os.makedirs(pc)
+os.symlink(os.path.join(pb, "sessions"), os.path.join(pc, "sessions"))
+roots = "%s:%s:%s" % (pa, pb, pc)
+
+stf = os.path.join(tmp, "herdr-spawn.json")
+json.dump({"tabs": {}}, open(stf, "w"))
+repo5 = os.path.join(tmp, "repo5")
+os.makedirs(os.path.join(repo5, ".git"))
+rc, out, err = atk("spawn", "w5", repo5, "--config-dir", pa, CLAUDE_CONFIG_DIR=roots,
+                   HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                   FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+sid5 = out.split()[2] if rc == 0 and len(out.split()) == 3 else ""
+pf = os.path.join(tmp, "spawn-agent", "w9-p1.events", sid5 + ".profile")
+check("P1 spawn --config-dir records the profile as <events>/<sid>.profile",
+      bool(sid5) and os.path.exists(pf) and open(pf).read().strip() == os.path.realpath(pa), (rc, out, err))
+
+SID9 = "33333333-3333-4333-8333-333333333333"
+
+
+def ready_case(rec_in, want=None, carrier_cfg=None, stale_in=None, flag=None, raw=None):
+    """One `atk ready` against a fake registry: a live carrier whose record sits in
+    rec_in's sessions/, and (want) a requested profile recorded the way spawn does."""
+    for d in (pa, pb):
+        for f in glob.glob(os.path.join(d, "sessions", "*.json")):
+            os.remove(f)
+    evd = os.path.splitext(LED2)[0] + ".events"
+    shutil.rmtree(evd, ignore_errors=True)
+    cenv = dict(os.environ)
+    cenv.pop("CLAUDE_CONFIG_DIR", None)
+    if carrier_cfg:
+        cenv["CLAUDE_CONFIG_DIR"] = carrier_cfg
+    c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], env=cenv)
+    procs.append(c)
+    rec = {"pid": c.pid, "name": "w9", "sessionId": SID9, "messagingSocketPath": "/tmp/none.sock",
+           "cwd": "/x", "status": "idle"}
+    json.dump(rec, open(os.path.join(rec_in, "sessions", "%d.json" % c.pid), "w"))
+    if stale_in:
+        json.dump(dict(rec, sessionId="44444444-4444-4444-8444-444444444444", name="old"),
+                  open(os.path.join(stale_in, "sessions", "%d.json" % c.pid), "w"))
+    open(LED2, "w").write("w9\tSURF\tPANE\tspawned\t%s\t-\tcmux\n" % SID9)
+    open(os.path.splitext(LED2)[0] + ".owner", "w").write(me)
+    if want or raw is not None:
+        os.makedirs(evd, mode=0o700)
+        open(os.path.join(evd, SID9 + ".profile"), "w").write(
+            raw if raw is not None else os.path.realpath(want) + "\n")
+    rc, out, err = atk("ready", "w9", "--timeout", "3", *(["--config-dir", flag] if flag else []),
+                       CLAUDE_CONFIG_DIR=roots)
+    c.kill()
+    c.wait()
+    return rc, out, err
+
+
+rc, out, err = ready_case(pb, want=pa)
+check("P2 spawn asked for A, the worker registered in B -> plain ready refuses, no success line, says close",
+      rc == 1 and "pid=" not in out and os.path.realpath(pb) in err and "close" in err, (rc, out, err))
+rc, out, err = ready_case(pa, want=pa)
+check("P3 the worker registered in A -> ready passes", rc == 0 and "pid=" in out, (rc, out, err))
+rc, out, err = ready_case(pb, want=pa, stale_in=pa)
+check("P4 a stale same-pid record in A (another sessionId) does not make B pass", rc == 1 and "pid=" not in out,
+      (rc, out, err))
+rc, out, err = ready_case(pb, want=pc, carrier_cfg=pb)
+check("P5 C's sessions/ is B's: the worker's env says B -> refused", rc == 1 and "pid=" not in out, (rc, out, err))
+rc, out, err = ready_case(pb, want=pc, carrier_cfg=pc)
+check("P6 C's sessions/ is B's: the worker's env says C -> passes", rc == 0 and "pid=" in out, (rc, out, err))
+rc, out, err = ready_case(pb, raw="-\n")
+check("P7 spawn recorded '-' (no profile requested) -> no check, no notice", rc == 0 and "pid=" in out and not err,
+      (rc, out, err))
+rc, out, err = ready_case(pb)
+check("P7b no sidecar at all (a hand-spawned or pre-sidecar row) -> passes, with a notice on stderr",
+      rc == 0 and "pid=" in out and "not checked" in err, (rc, out, err))
+rc, out, err = ready_case(pb, raw="")
+check("P7c an empty sidecar -> refused, not read as 'no profile'", rc == 1 and "pid=" not in out, (rc, out, err))
+rc, out, err = ready_case(pb, raw="garbage\n")
+check("P7d a sidecar that is neither '-' nor an absolute path -> refused", rc == 1 and "pid=" not in out,
+      (rc, out, err))
+rc, out, err = ready_case(pa, flag=os.path.join(tmp, "no-such-profile"))
+check("P8 ready --config-dir that does not exist -> refused like spawn's", rc == 1 and "does not exist" in err,
+      (rc, out, err))
+
+# 8c. Round two of #48's review.
+#   P9   the environment is read whole: a profile path with a space is one value, and
+#        an argv word shaped like CLAUDE_CONFIG_DIR= is not the environment
+#   P10  an environment that can't be read is None, never "unset, so ~/.claude"
+#   P11  the sidecar is written like worker-event.py's files: 0600, through no symlink
+#   P12  spawn with no --config-dir still records '-', so its row is told apart
+#        from a hand-spawned one
+spacey = os.path.join(tmp, "prof with space")
+os.makedirs(spacey)
+c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "CLAUDE_CONFIG_DIR=/bogus"],
+                     env=dict(os.environ, CLAUDE_CONFIG_DIR=spacey))
+procs.append(c)
+time.sleep(0.3)
+c2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", "CLAUDE_CONFIG_DIR=/bogus"],
+                      env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
+procs.append(c2)
+time.sleep(0.3)
+rc, out, err = py("import atk, json\nprint(json.dumps([atk.env_profile(%d), atk.env_profile(%d), atk.env_profile(1)]))"
+                  % (c.pid, c2.pid))
+got = json.loads(out) if rc == 0 and out.strip() else None
+check("P9 a profile path with a space is read whole, and an argv word is not the environment",
+      got is not None and got[0] == os.path.realpath(spacey), (out, err))
+check("P9b unset in a readable environment -> ~/.claude, whatever the argv says",
+      got is not None and got[1] == os.path.realpath(os.path.expanduser("~/.claude")), (out, err))
+check("P10 an environment that can't be read (pid 1) -> None", got is not None and got[2] is None, (out, err))
+c.kill(); c2.kill()
+json.dump({"pid": 4242, "name": "w9", "sessionId": SID9}, open(os.path.join(pb, "sessions", "4242.json"), "w"))
+rc, out, err = py("import atk\natk.env_profile = lambda pid: None\nprint(atk.profile_of(%r, %r, %r))"
+                  % ("4242", SID9, pc), CLAUDE_CONFIG_DIR=roots)
+check("P10b shared sessions/ and an unreadable environment -> no profile proven, not a guess",
+      rc == 0 and out.strip().startswith("(None,") and "environment" in out, (out, err))
+os.remove(os.path.join(pb, "sessions", "4242.json"))
+
+led11 = os.path.join(tmp, "p11", "led.tsv")
+os.makedirs(os.path.dirname(led11))
+os.makedirs(os.path.splitext(led11)[0] + ".events", mode=0o700)
+victim = os.path.join(tmp, "p11-victim")
+open(victim, "w").write("untouched\n")
+os.symlink(victim, os.path.join(os.path.splitext(led11)[0] + ".events", SID9 + ".profile"))
+rc, out, err = py("import atk\natk.record_profile(%r, %r, %r)" % (led11, SID9, os.path.realpath(pa)))
+pf11 = os.path.join(os.path.splitext(led11)[0] + ".events", SID9 + ".profile")
+check("P11 the sidecar is 0600 and a planted symlink is replaced, never written through",
+      rc == 0 and open(victim).read() == "untouched\n" and not os.path.islink(pf11)
+      and oct(os.stat(pf11).st_mode & 0o777) == "0o600" and open(pf11).read().strip() == os.path.realpath(pa),
+      (rc, err, open(victim).read()))
+
+json.dump({"tabs": {}}, open(stf, "w"))
+repo12 = os.path.join(tmp, "repo12")
+os.makedirs(os.path.join(repo12, ".git"))
+rc, out, err = atk("spawn", "w12", repo12, CLAUDE_CONFIG_DIR=roots,
+                   HERDR_ENV="1", HERDR_PANE_ID="w9:p1", HERDR_WORKSPACE_ID="w9",
+                   FAKE_HERDR=stf, PATH=bindir + os.pathsep + os.environ["PATH"])
+sid12 = out.split()[2] if rc == 0 and len(out.split()) == 3 else ""
+pf12 = os.path.join(tmp, "spawn-agent", "w9-p1.events", sid12 + ".profile")
+check("P12 spawn with no --config-dir still records '-'",
+      bool(sid12) and os.path.exists(pf12) and open(pf12).read().strip() == "-", (rc, out, err))
 
 # c. a name appended under the lock is never appended twice
 LED4 = os.path.join(tmp, "dup", "led.tsv")

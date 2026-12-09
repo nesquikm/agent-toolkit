@@ -2031,47 +2031,54 @@ shell *script* gets the second one. That gap is why the test is `python3` + `uni
 this repo's only scripting dependency, and why a guard that looked repaired interactively
 would have shipped broken.
 
-### 7j. Every launch line hands the worker its events directory — *static*
+### 7j. Every launch hands the worker its events directory — *static*
 
 The watcher reports a question as it opens only if the worker's hook knows where to
-write, and only the launch line tells it: `AGENT_TOOLKIT_EVENTS`, set to
-`${LEDGER%.tsv}.events`. A launch line without it still launches a healthy worker,
+write, and only the launch tells it: `AGENT_TOOLKIT_EVENTS`, set to
+`${LEDGER%.tsv}.events`. A launch without it still starts a healthy worker,
 and every check that watches that worker still passes, because the watcher falls back
 to sampling the registry. That is why this check is static. Nothing at runtime fails
 when the variable goes missing. The only runtime sign is one `WARN ASK … no hook
 event` line, the first time a question arrives.
 
 The hosts deliver it differently. cmux types a shell line, so the line puts the
-variable in front of `claude`. `herdr agent start` builds the argv itself and passes
-no environment, so the herdr lines pass it in a `--settings` JSON `env` block, which
-Claude Code applies to its hooks (measured 2026-12-07 with a one-shot `claude -p`
-whose `SessionStart` hook printed the value). There are four lines per host and all
-of them must carry it. Each block must also bind `$LEDGER` itself, because a variable
-that was never bound expands to `.events`, a relative path, in the worker's cwd:
+variable in front of `claude`, and all four of its launch lines must carry it.
+`herdr agent start` builds the argv itself and passes no environment. But the
+`claude` it starts inherits the pane shell's environment, so herdr sets the variable
+where the pane is **placed**, with `--env` on `tab create` and on `pane split`
+(measured live on herdr 0.8.0, 2026-12-09, #43). So on herdr the two placement lines
+must carry it, and the four launch lines must **not** carry a `--settings` block: that
+was the pre-#43 delivery, and it can't carry a profile. Every block that uses
+`$LEDGER` must also bind it itself, because a variable that was never bound expands to
+`.events`, a relative path, in the worker's cwd:
 
 ```bash
 H=plugins/agent-toolkit/skills/spawn-agent/hosts
 CM='cmux send .*claude -n \$NAME'
 HD='herdr agent start .*-n "\$NAME"'
+HP='^(OUT=\$\()?herdr (tab create|pane split) '
 fail=0
 total=$(grep -cE "$CM" "$H/cmux.md")
 with=$(grep -E "$CM" "$H/cmux.md" | grep -cF 'AGENT_TOOLKIT_EVENTS=\"${LEDGER%.tsv}.events\" claude -n')
 echo "cmux.md: total=$total with-events=$with"
 { [ "$total" -eq 4 ] && [ "$with" -eq "$total" ]; } || { echo "FAIL cmux.md"; fail=1; }
 total=$(grep -cE "$HD" "$H/herdr.md")
-with=$(grep -E "$HD" "$H/herdr.md" | grep -cF -- '--settings "{\"env\":{\"AGENT_TOOLKIT_EVENTS\":\"${LEDGER%.tsv}.events\"}}"')
-echo "herdr.md: total=$total with-events=$with"
-{ [ "$total" -eq 4 ] && [ "$with" -eq "$total" ]; } || { echo "FAIL herdr.md"; fail=1; }
+blob=$(grep -E "$HD" "$H/herdr.md" | grep -c -- '--settings')
+echo "herdr.md launch: total=$total with-settings=$blob"
+{ [ "$total" -eq 4 ] && [ "$blob" -eq 0 ]; } || { echo "FAIL herdr.md launch lines"; fail=1; }
+total=$(grep -cE "$HP" "$H/herdr.md")
+with=$(grep -E "$HP" "$H/herdr.md" | grep -cF -- '--env "AGENT_TOOLKIT_EVENTS=${LEDGER%.tsv}.events"')
+echo "herdr.md placement: total=$total with-events=$with"
+{ [ "$total" -eq 2 ] && [ "$with" -eq "$total" ]; } || { echo "FAIL herdr.md placement lines"; fail=1; }
 for f in "$H/cmux.md" "$H/herdr.md"; do
-  awk -v c=0 '/^```bash/{b="";inb=1;next} /^```/{if(inb && b ~ /(cmux send|herdr agent start)[^\n]*-n "?\$NAME/ && b !~ /LEDGER="\$\{TMPDIR:-\/tmp\}\/spawn-agent\/\$\{CALLER_SLOT\}\.tsv"/){print "FAIL unbound LEDGER in a launch block of " FILENAME; bad=1} inb=0;next} inb{b=b $c "\n"} END{exit bad}' "$f" || fail=1
+  awk -v c=0 '/^```bash/{b="";inb=1;next} /^```/{if(inb && b ~ /LEDGER%\.tsv/ && b !~ /LEDGER="\$\{TMPDIR:-\/tmp\}\/spawn-agent\/\$\{CALLER_SLOT\}\.tsv"/){print "FAIL unbound LEDGER in a block of " FILENAME; bad=1} inb=0;next} inb{b=b $c "\n"} END{exit bad}' "$f" || fail=1
 done
 exit $fail
 ```
 
-**PASS** is `with-events=4` on both hosts, no `FAIL` line, and exit 0. The check was
-falsified against main at 53a404e (`with-events=0` on both hosts and eight unbound
-blocks, exit 1), and against a tree with one herdr `LEDGER=` line deleted (exactly
-that block named, exit 1).
+**PASS** is cmux `with-events=4`, herdr launch `with-settings=0`, herdr placement
+`with-events=2`, no `FAIL` line, and exit 0. The check was falsified against main at
+6f80c7f (herdr launch `with-settings=4`, placement `with-events=0`, exit 1).
 
 ## 8. The task, the address, and the reply — *core*
 
@@ -3411,7 +3418,7 @@ parser, not the feature. That contrast is the check.
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and forty-four `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and seventy-one `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3421,7 +3428,8 @@ caller. Nothing is placed and no worker starts.
   - `--root` with a repo outside it, a symlink escaping it, and a root reached
     through a link;
   - `--config-dir` that is missing, unswept, or swept through `CLAUDE_CONFIG_DIR`;
-  - herdr with `--config-dir`;
+  - herdr with `--config-dir` (G10): allowed since #43, with `CLAUDE_CONFIG_DIR`
+    as a `--env` on the placement line and no `--settings` anywhere;
   - no host, and a bad subcommand.
 - **L1–L4, the setup block's ledger checks:** a foreign format, rows with no
   sidecar, another run's claim over rows, and another run's claim over an empty
@@ -3431,7 +3439,9 @@ caller. Nothing is placed and no worker starts.
   variables substituted, **token for token** (`shlex.split` on both sides). They
   are not compared byte for byte: `atk.py` shlex-quotes each value where the host
   files double-quote it. The CLI cannot drift from the documented line without this
-  failing.
+  failing. On herdr the dry run prints two lines, placement and launch. The
+  placement must equal `herdr.md`'s `tab create` line, `--env` included, and the
+  launch must carry no `--settings` (#43).
 - **B1–B5, close's B15 logic,** on a real tree of sleepers: a parent, two children,
   and a double-forked grandchild that ends up under pid 1. The walk finds the
   parent and both children, and not the escaped grandchild. Every walked process is
@@ -3450,10 +3460,33 @@ caller. Nothing is placed and no worker starts.
   - R5: 8 appenders and 8 rewriters run in parallel and lose no row.
   - R6–R6c: herdr closes the tab only when the worker's pane is alone in it.
     These cases run against a fake `herdr` on `PATH`.
+  - R6d–R6f: herdr's `agent start` is retried on `agent_pane_busy` only (a new
+    tab's shell still starting), until `START_WAIT` runs out. The fake writes that
+    error to stderr, as herdr 0.8.0 does.
   - R7: `ready` refuses an empty pid.
   - R8: `close` refuses an alive but unregistered worker, found by its minted id.
   - R9: 8 parallel appends of one name write exactly one row. The name is
     re-checked inside the append lock.
+- **P1–P8, the requested profile (#43, #48 review),** through `atk ready` itself,
+  against a fake registry and a live carrier process:
+  - P1: `spawn --config-dir` (herdr, with the fake `herdr`) records the profile as
+    `<events>/<sid>.profile`.
+  - P2: plain `ready` refuses a worker that registered in another profile. Nothing
+    goes to stdout, and stderr names the profile found and says to close.
+  - P3: the right profile passes.
+  - P4: a stale record under the same pid, with another `sessionId`, doesn't count.
+  - P5, P6: a symlinked, shared `sessions/` lets the worker's environment decide.
+  - P7: a recorded `-` means no check and no notice. P7b: a missing record (a
+    hand-spawned or older row) passes with a stderr notice. P7c, P7d: an empty or
+    garbled record is refused.
+  - P8: `ready --config-dir` is validated like spawn's.
+  - P9, P9b: the environment is read whole, so a profile path with a space is one
+    value, and an argv word shaped like `CLAUDE_CONFIG_DIR=` is ignored.
+  - P10, P10b: an unreadable environment (pid 1) is `None`, and in the shared layout
+    that is a refusal.
+  - P11: the record is 0600, and a symlink planted at its name is replaced, never
+    written through.
+  - P12: `spawn` without `--config-dir` records `-`.
 
 **Mutations.** Each fix was reverted on its own, and each reversion fails its case:
 
@@ -3467,6 +3500,20 @@ caller. Nothing is placed and no worker starts.
 | no ledger lock | R5 |
 | tab close always | R6b, R6c |
 | empty pid pinned | R7 |
+| no `--env` on herdr placement | G10, D herdr placement ×4 |
+| no `agent_pane_busy` retry | R6d, R6f |
+| herdr error read from stdout only | R6d, R6f |
+| `ready`'s profile check deleted | P2, P4, P5 |
+| profile check inverted | P2–P6 |
+| profile matched on pid alone | P4 |
+| shared `sessions/` decided by registry | P5 |
+| spawn records no profile | P1 |
+| profile checked only with `ready --config-dir` | P2, P4, P5 |
+| environment split from `ps eww` | P9, P9b, P10 |
+| unreadable environment read as unset | P10 |
+| record written in place, not via an O_EXCL temp file | P11 |
+| empty record read as "no profile" | P7c |
+| record written only with `--config-dir` | P12 |
 | no live-carrier check | R8 |
 | no name re-check under the append lock | R9 |
 
@@ -3490,7 +3537,23 @@ lines, and the surface was gone. A second run checked the review fixes live:
 - `answer` on an idle worker was refused.
 - `key` on the idle worker was sent without `--force`.
 - `close` signalled 2 proven descendants and nothing was left. On this CLI the background shell stayed in
-claude's tree (its ppid was claude). herdr is synthetic only (#43).
+claude's tree (its ppid was claude).
+
+**herdr, live on 0.8.0, 2026-12-09 (#43).** The run used an isolated
+`herdr --session atk43`, started in a cmux split, with a scratch `TMPDIR`. `atk.py`
+ran with `HERDR_SESSION=atk43` and a caller identity pointing at that session's root
+pane, so the caller's pane was synthetic and everything below it was real herdr:
+- `spawn` → `ready` → `{"ev":"start"}` at readiness.
+- One AskUserQuestion: the watcher printed one `ASK … -- "<q>"` and no `WARN`.
+- `occupant.py` exit 0 on the pane's tty while the worker waited.
+- `key down` → `answer --row '2\. Blue'` → a `post` event → `DONE`.
+- `close`: nothing carried the minted id afterwards.
+
+The first attempt found the `agent_pane_busy` race (R6d). `spawn --config-dir`
+launched, and `ready` refused it: this machine's `.zshrc` hook resets
+`CLAUDE_CONFIG_DIR` by directory (see `herdr.md` §3). What was not run: a
+non-default profile end to end in a shell with no such hook, herdr other than 0.8.0,
+a herdr server not started from cmux, and Linux.
 
 ## 12. Teardown, and proof that nothing leaked
 

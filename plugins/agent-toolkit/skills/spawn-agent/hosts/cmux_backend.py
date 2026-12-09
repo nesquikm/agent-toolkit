@@ -52,7 +52,7 @@ def name_taken(name):
     return False  # cmux keeps no agent namespace of its own; peer.py covers Claude's
 
 
-def place(rows, repo, name):
+def place(rows, repo, name, env=()):  # env rides on the typed line (launch_line)
     """One split per run: reuse a live pane this run already owns (newest row first),
     else split once, anchored on the caller. Returns (l1 surface uuid, l2 pane uuid)."""
     ws = workspace()

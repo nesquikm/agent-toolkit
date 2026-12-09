@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """herdr backend for lib/atk.py: the commands hosts/herdr.md documents, as functions.
 
-Nothing here decides anything; see cmux_backend.py. Verified synthetically only --
-the live check of this host's launch line is issue #43.
+Nothing here decides anything; see cmux_backend.py. Verified live on herdr 0.8.0
+(2026-12-09, #43): spawn, ready, an AskUserQuestion answered through `answer`, and
+close, with and without --config-dir.
 """
 import json
 import os
 import subprocess
+import time
 
 NAME = "herdr"
 
@@ -24,6 +26,18 @@ def _json(p):
         return json.loads(p.stdout or "{}")
     except ValueError:
         return {}
+
+
+def _error_code(p):
+    """herdr 0.8.0 writes its error JSON to stderr, not stdout; read either."""
+    for text in (p.stderr, p.stdout):
+        try:
+            code = ((json.loads(text or "{}").get("error")) or {}).get("code", "")
+        except (ValueError, AttributeError):
+            continue
+        if code:
+            return code
+    return ""
 
 
 def caller_pane():
@@ -50,11 +64,21 @@ def name_taken(name):
     return _run(["herdr", "agent", "get", name]).returncode == 0
 
 
-def place(rows, repo, name):
+def place_args(repo, name, env=()):
+    """`herdr agent start` builds claude's argv itself and passes no environment, but
+    the claude it starts inherits the pane shell's, and `tab create --env` sets that
+    (measured 2026-12-09, #43). So the worker's variables ride on the tab, and
+    CLAUDE_CONFIG_DIR is in claude's environment before it starts."""
+    args = ["herdr", "tab", "create", "--workspace", workspace(), "--cwd", repo, "--label", name, "--no-focus"]
+    for k, v in env:
+        args += ["--env", "%s=%s" % (k, v)]
+    return args
+
+
+def place(rows, repo, name, env=()):
     """A tab per worker: --no-focus does not steal focus, and --cwd is the launch
     directory (herdr.md section 3). Returns (l1 pane id, l2 terminal id)."""
-    p = _run(["herdr", "tab", "create", "--workspace", workspace(), "--cwd", repo, "--label", name,
-              "--no-focus"])
+    p = _run(place_args(repo, name, env))
     root = (_json(p).get("result") or {}).get("root_pane") or {}
     l1, l2 = root.get("pane_id", ""), root.get("terminal_id", "")
     if p.returncode != 0 or not l1 or not l2:
@@ -64,24 +88,30 @@ def place(rows, repo, name):
     return l1, l2
 
 
+# A tab's shell takes a moment to reach its prompt, and until it does `agent start`
+# refuses with agent_pane_busy and starts nothing. The first live run hit exactly
+# that, calling agent start straight after tab create (2026-12-09, #43). That refusal
+# is the only one retried, and only until START_WAIT runs out.
+START_WAIT = 15.0
+
+
 def launch(l1, repo, name, sid, extra, env):
-    """`herdr agent start` builds the argv itself and passes no environment, so the
-    variables travel in a --settings env block, which Claude Code applies to its
-    hooks. That cannot carry CLAUDE_CONFIG_DIR (settings are read FROM that
-    directory), so atk.py refuses --config-dir on this host before getting here."""
-    if any(k == "CLAUDE_CONFIG_DIR" for k, _ in env):
-        raise HostError("--config-dir is not supported on herdr yet (#43)")
-    p = _run(["herdr", "agent", "start", name, "--kind", "claude", "--pane", l1, "--"]
-             + launch_args(name, sid, extra, env))
+    """`env` is already in the pane: place() put it on the tab."""
+    args = ["herdr", "agent", "start", name, "--kind", "claude", "--pane", l1, "--"] + launch_args(name, sid, extra, env)
+    deadline = time.monotonic() + START_WAIT
+    while True:
+        p = _run(args)
+        if p.returncode == 0 or time.monotonic() >= deadline:
+            break
+        if _error_code(p) != "agent_pane_busy":
+            break
+        time.sleep(0.25)
     if p.returncode != 0:
         raise HostError("herdr agent start failed: " + (p.stderr or p.stdout).strip())
 
 
-def launch_args(name, sid, extra, env):
-    args = ["-n", name, "--session-id", sid]
-    if env:
-        args += ["--settings", json.dumps({"env": dict(env)}, separators=(",", ":"))]
-    return args + list(extra)
+def launch_args(name, sid, extra, env=()):
+    return ["-n", name, "--session-id", sid] + list(extra)
 
 
 def remote_control_args(name):
