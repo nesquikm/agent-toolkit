@@ -3302,6 +3302,19 @@ the question sat until a human found it. Three groups:
   `waitingFor` is never an `ASK` or a `STILL ASK`. It never was: the replay of the live
   transcript showed the worker as `busy` while its background agent ran, not
   `waiting`.
+- **S, `--stamp` (#39).** With the flag, `ASK` and `STILL ASK` carry ` @HH:MM:SS`
+  between the fixed fields and the ` -- "<q>"` hint (S1). The stamp is when the
+  question was asked, from the registry's `statusUpdatedAt` here, and the `STILL ASK`
+  repeats it unchanged (S1b). A re-armed watcher's `ASK` for a question open 5 minutes
+  is stamped 5 minutes back, not now (S1c). S2 is the compatibility promise: on
+  stamped lines, the whitespace fields still give the name and the age, ` -- "(.*)"$`
+  still gives the question, and the prefixes still read `ASK` / `STILL ASK`. S3 is the
+  control: without the flag the lines are exactly the old ones, and it passes on
+  v0.13.0. S4: `ATTN`, `STILL ATTN` and `CLEAR` never get a stamp. S5: a wait with no
+  mark and no event prints no stamp, rather than "now". The event path's
+  stamp, from the hook's own `t`, is 11i's WS. Against v0.13.0's watcher, S1, S1b,
+  S1c, S2 and S4 fail. Against #49's first head, which stamped print time, S1b and
+  S1c fail.
 - **C, CLI.** The old `<ledger> [poll]` form runs unchanged, the flags parse in either
   spelling and in any position, and every bad value is a usage line with exit 1, never
   a traceback in the notification stream.
@@ -3323,7 +3336,7 @@ W="<plugin root>/skills/spawn-agent/lib/watch-workers.py"
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/watch-events.py" "$W"
 ```
 
-PASS is **exit 0** and twenty-two `PASS` lines ending in `FAILURES: 0`. It finds
+PASS is **exit 0** and twenty-seven `PASS` lines ending in `FAILURES: 0`. It finds
 `worker-event.py` next to the watcher.
 
 What it guards is #40, together with the stale half of #39. Each poll the watcher
@@ -3359,6 +3372,13 @@ each registry write. The ids the hook reports are the ones the transcript record
   old line): the registry still reports every question, and one `WARN` says why.
   **W9** is a run with no events directory at all, and its output is identical to
   before.
+- **WS** is `--stamp` on the event path: the `ASK` that a `pre` event produces carries
+  that event's own `t`, when the question was asked. The `pre` is dated 90 s back, so a
+  print-time stamp fails it. Removing the stamp from the event-path `ASK` fails it too.
+- **WS2, WS3** hand the watcher a hook `t` it can't trust: 1e30, and 8 days old. Under
+  `--stamp` the first used to crash the watcher inside `time.localtime`, and since that
+  event never retires, every re-arm crashed too. Both cases now print a bare `ASK`, and
+  the watcher lives on to `DONE`.
 - **H1–H6** run the hook itself. With the variable unset it writes nothing and prints
   nothing. It never records the options or the answer, it creates the directory with
   mode 0700, it ignores every other tool, a session id shaped like a path, and junk

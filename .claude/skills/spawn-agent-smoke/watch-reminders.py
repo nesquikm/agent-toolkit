@@ -374,6 +374,68 @@ got = r.finish()
 check("R14c empty waitingFor -> no ASK, no STILL ASK", bool(got) and not
       [g for g in got if g.startswith("ASK") or g.startswith("STILL ASK")], got)
 
+# S. --stamp (#39): ASK and STILL ASK carry the watcher's wall clock, so a line that
+#    reached its reader late says how late. The stamp is the time the question was
+#    ASKED, the same on every reminder for it. Opt-in, so a watcher armed without it
+#    prints exactly what it printed before. The stamp sits after the fixed fields
+#    and before the ` -- "<q>"` hint, so a reader that splits on whitespace for the
+#    name and the age, or takes the hint with ` -- "(.*)"$`, reads the same values.
+STAMP = r" @\d\d:\d\d:\d\d"
+
+
+def stamped_run(args):
+    r = Rig(args=args)
+    r.reg("busy", mark=ms_now()); hold(0.6)
+    r.tx_line(prompt("go")); r.tx_line(ask_use("s1", "Stamp me?"))
+    asked = time.time()
+    r.reg("waiting", "input needed", int(asked * 1000)); hold(1.6)
+    return r.finish(), asked
+
+
+def stamp_epoch(line, near):
+    """The epoch second a line's @HH:MM:SS names, taken on the day of `near`."""
+    m = re.search(r" @(\d\d:\d\d:\d\d)(?: |$)", line)
+    if not m:
+        return None
+    day = time.strftime("%Y-%m-%d ", time.localtime(near))
+    return time.mktime(time.strptime(day + m.group(1), "%Y-%m-%d %H:%M:%S"))
+
+
+got, asked = stamped_run(("--remind", "1", "--remind-max", "2", "--stamp"))
+match("S1 --stamp: ASK and STILL ASK carry @HH:MM:SS before the hint", got,
+      [ASK + STAMP + SQ("Stamp me?"), r"STILL ASK  %s \d+[smh](?:\d\dm)?%s%s" % (N, STAMP, SQ("Stamp me?"))])
+eps = [stamp_epoch(g, asked) for g in got]
+check("S1b the stamp is when the question was asked, and STILL ASK repeats it unchanged",
+      len(eps) == 2 and None not in eps and eps[0] == eps[1] and abs(eps[0] - asked) < 1.5, (got, asked))
+r = Rig(args=("--remind", "1", "--remind-max", "2", "--stamp"))
+old = time.time() - 300
+r.reg("waiting", "input needed", int(old * 1000)); hold(1.0)
+got1 = r.finish()
+e = stamp_epoch(got1[0], old) if got1 else None
+check("S1c a re-armed watcher's ASK for a question open 5 min is stamped 5 min ago, not now",
+      bool(got1) and got1[0].startswith("ASK  " + NAME + " @") and e is not None and abs(e - old) < 1.5, (got1, old))
+check("S2 an old reader still gets name, age and hint from stamped lines",
+      len(got) == 2 and got[0].split()[0] == "ASK" and got[0].split()[1] == NAME
+      and got[1].split()[:3] == ["STILL", "ASK", NAME] and re.fullmatch(r"\d+[smh](?:\d\dm)?", got[1].split()[3])
+      and all(re.search(r' -- "(.*)"$', g).group(1) == "Stamp me?" for g in got)
+      and all(g.startswith(("ASK", "STILL ASK")) for g in got), got)
+got, _ = stamped_run(("--remind", "1", "--remind-max", "2"))
+match("S3 without --stamp: the lines are exactly the old ones", got,
+      [ASK + SQ("Stamp me?"), still("ASK ", SQ("Stamp me?"))])
+r = Rig(args=("--remind", "1", "--remind-max", "2", "--stamp"))
+r.reg("busy", mark=ms_now()); hold(0.6)
+r.reg("waiting", "permission prompt", ms_now()); hold(1.4)
+r.reg("idle", mark=ms_now())
+match("S4 --stamp leaves ATTN, STILL ATTN and CLEAR alone", r.finish(), [ATTN, still("ATTN"), CLEAR])
+
+# S5. No asked time known -> no stamp, never "now" posing as one (#49 review 2). A
+#     registry wait with no statusUpdatedAt, no transcript call and no events.
+r = Rig(args=("--remind", "1", "--remind-max", "2", "--stamp"))
+r.reg("waiting", "input needed"); hold(1.6)
+got = r.finish()
+check("S5 no mark, no event -> ASK and STILL ASK print with no stamp",
+      bool(got) and got[0] == "ASK  " + NAME and all(" @" not in g for g in got), got)
+
 # -------------------------------------------------------------------- H: hints
 
 # H1. A permission prompt names the pending tool -- and NEVER its arguments.
@@ -592,6 +654,7 @@ for label, args in [
     ("nan remind", ("led", "--remind", "nan")),
     ("bad poll", ("led", "x")),
     ("three positionals", ("led", "1", "2")),
+    ("--stamp with a value", ("led", "--stamp=1")),
 ]:
     rc, err = usage_rc(*args)
     check("C usage error: " + label, rc == 1 and err.startswith("usage:") and "Traceback" not in err,

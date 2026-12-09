@@ -1216,7 +1216,7 @@ catch a lost `ASK`.
 ```bash
 python3 -u "${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/watch-workers.py" \
     "${TMPDIR:-/tmp}/spawn-agent/<CALLER_SLOT>.tsv" \
-    --only-blocking --sweep 600 --for 1740
+    --only-blocking --sweep 600 --for 1740 --stamp
 ```
 
 To leave out a worker you have parked on purpose, add `--exclude <name>` to that line
@@ -1232,6 +1232,24 @@ To leave out a worker you have parked on purpose, add `--exclude <name>` to that
   watcher killed …`, but a kill that takes down a whole pipeline can lose that line. So
   keep `--for` under the timeout. **Re-arm on every `EXPIRE`**, and run the ledger
   recovery below.
+- `--stamp` adds the time the question was **asked** to `ASK` and `STILL ASK`:
+  `ASK  <name> @14:29:05 -- "<q>"`, `STILL ASK  <name> 2m @14:29:05 -- "<q>"`. The time
+  comes from the worker's hook event, else from the registry, and every reminder for
+  one question repeats it. On a loaded machine a line can reach you minutes after the
+  watcher printed it. #39 saw 2 min, with an idle receiver and load above 10. For an
+  `ASK`, arrival minus stamp is how long the question has waited, delivery lag
+  included. For a `STILL ASK`, subtract its age as well. An `ASK` from a re-armed
+  watcher with an old stamp is an old question, not a new one. When the gap is large,
+  check `owned.py … status` before acting. Without the flag the lines are exactly as
+  before, and with it the name, the age and the quoted question sit in the same
+  places, so a reader that splits on spaces or matches ` -- "(.*)"$` still works.
+  The stamp is local time with no date. No stamp is printed when the asked time is
+  unknown or out of range (more than a week old, or ahead of the clock). The stamp
+  is never "now" standing in for the asked time. The hook event for that exact
+  call is the source; there is no fallback to the oldest open event. Without a hook
+  event the registry's mark is used, and the registry can rewrite that mark while
+  the question stays open, so a re-armed watcher with no hook event may show a
+  later time than the real one.
 - `--exclude` is for a worker that is deliberately parked on a question for the owner.
   Remove it once the worker is unparked. Never filter `STILL`: a reminder is the second
   chance at a question whose first line was lost.

@@ -26,7 +26,7 @@ fails = 0
 
 
 class Rig:
-    def __init__(self, events=True, pre_events=()):
+    def __init__(self, events=True, pre_events=(), args=()):
         self.d = tempfile.mkdtemp(prefix="replay-")
         for sub in ("sessions", "home", "projects/-replay-cwd"):
             os.makedirs(os.path.join(self.d, sub))
@@ -42,7 +42,7 @@ class Rig:
         with open(led, "w") as fh:
             fh.write("\t".join([NAME, "L1", "L2", "spawned", SID, str(os.getpid()), "cmux"]) + "\n")
         env = dict(os.environ, CLAUDE_CONFIG_DIR=self.d, HOME=os.path.join(self.d, "home"))
-        self.w = subprocess.Popen([sys.executable, "-u", W, led, str(POLL)],
+        self.w = subprocess.Popen([sys.executable, "-u", W, led, str(POLL), *args],
                                   stdout=subprocess.PIPE, text=True, env=env)
 
     def reg(self, status, waiting_for=None, mark=None):
@@ -269,6 +269,33 @@ r.reg("busy", mark=now_ms()); hold()
 r.event(None, raw='{"t": 1, "ev": "pre", "id": "toolu_tor'); r.event("pre", "toolu_ok", "intact?"); hold()
 check("W10 torn event line skipped, the next one read", r.finish(), [Q("intact?")])
 
+
+# WS. --stamp on the event path (#39, #49 review): the ASK a hook event produces is
+#     stamped with the hook's own `t`, when the question was asked, not when the
+#     line was printed. The pre is dated 90 s back, so a print-time stamp would miss.
+t_asked = time.time() - 90
+r = Rig(args=("--stamp",))
+r.reg("busy", mark=int((t_asked - 5) * 1000)); hold()  # older than the pre, so it can't retire it
+r.event("pre", "toolu_ws", "stamped?", t=t_asked); hold()
+r.event("post", "toolu_ws"); hold()
+r.reg("idle", mark=now_ms()); hold()
+check("WS --stamp: the event-path ASK carries the hook's asked time", r.finish(),
+      ['%s @%s -- "stamped?"' % (ASK, time.strftime("%H:%M:%S", time.localtime(t_asked))), DONE])
+
+# WS2-WS3. A hook event's `t` is data, not a promise (#49 review 2). Under --stamp an
+#     out-of-range one (1e30) used to kill the watcher inside time.localtime, and the
+#     event never retires, so every re-arm died the same way. A `t` outside the week
+#     window wait_age uses gets no stamp: the line prints bare, the watcher lives on.
+for tag, bad in (("WS2", 1e30), ("WS3", time.time() - 8 * 86400)):
+    r = Rig(args=("--stamp",))
+    r.reg("busy", mark=int((min(bad, time.time()) - 5) * 1000) if bad < 1e12 else now_ms() - 1000); hold()
+    r.event("pre", "toolu_" + tag, "bad clock?", t=bad); hold()
+    r.event("post", "toolu_" + tag); hold()
+    r.reg("idle", mark=now_ms()); hold()
+    got = r.finish()
+    check("%s --stamp, hook t=%r -> the ASK prints without a stamp and the watcher survives to DONE" % (tag, bad),
+          [g for g in got if not g.startswith("WARN")][-1:], [DONE])
+    check("%s ... and no ASK line carries a stamp" % tag, [g for g in got if g.startswith("ASK") and " @" in g], [])
 
 # --- the hook itself -------------------------------------------------------
 def hook(payload, env_dir):
