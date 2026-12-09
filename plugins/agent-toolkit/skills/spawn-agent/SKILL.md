@@ -2493,6 +2493,12 @@ python3 "$A" close  <name> [--busy-ok]
   after symlinks are resolved. `--dry-run` runs every check and prints the launch
   without placing or writing anything. Every append to the ledger, and every
   rewrite of it, is serialised under a lock, so parallel calls lose no row.
+  On both hosts, every spawn now creates the run's `.events` directory before
+  placing anything, and refuses when it exists but isn't a directory this user
+  owns. That is where it writes `<sid>.profile`, the requested profile, or `-` for
+  none. A cmux spawn without `--config-dir` used to leave that directory to the
+  worker's first question, so a foreign directory or a symlink planted there now
+  stops the spawn instead of silently costing the run its question events.
 - **Two guards, both opt-in.** `--root DIR` refuses a repo whose real path is
   outside DIR. `--config-dir DIR` launches the worker under that profile, and is
   refused unless the profile is one the registry lookups sweep (`~/.claude`,

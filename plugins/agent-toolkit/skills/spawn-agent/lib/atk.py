@@ -381,12 +381,24 @@ def record_profile(ledger, sid, cfg):
         raise Refuse("%s is not a directory of ours; not recording the profile there" % root)
     path = profile_path(ledger, sid)
     tmp = "%s.%d.tmp" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        os.write(fd, (cfg + "\n").encode())
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as e:
+        # Something already sits at our temp name -- a planted symlink, say. Not
+        # ours to remove, and nothing to write through.
+        raise Refuse("cannot create the profile record's temp file %s (%s); not spawning" % (tmp, e.strerror or e))
+    try:
+        try:
+            os.write(fd, (cfg + "\n").encode())
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise Refuse("cannot write the profile record %s (%s); not spawning" % (path, e.strerror or e))
 
 
 def requested_profile(ledger, sid, name):
@@ -405,6 +417,9 @@ def requested_profile(ledger, sid, name):
         raise Refuse("cannot read %s's profile record %s (%s); not calling it ready" % (name, path, e))
     try:
         val = os.read(fd, 4096).decode(errors="replace").strip()
+    except OSError as e:  # a directory at that name, say
+        raise Refuse("cannot read %s's profile record %s (%s); not calling it ready"
+                     % (name, path, e.strerror or e))
     finally:
         os.close(fd)
     if val == NO_PROFILE:
@@ -425,7 +440,7 @@ def process_env(pid):
     try:
         if sys.platform.startswith("linux"):
             with open("/proc/%d/environ" % int(pid), "rb") as fh:
-                items = fh.read().split(b"\0")
+                return parse_environ(fh.read())
         elif sys.platform == "darwin":
             import ctypes
             import ctypes.util
@@ -449,10 +464,24 @@ def process_env(pid):
             return None
     except (OSError, ValueError):
         return None
+    return parse_items(items)
+
+
+def parse_environ(blob):
+    """A /proc/<pid>/environ blob -- NUL-terminated KEY=VALUE entries -- as a dict,
+    or None when it holds none (a zombie's is empty). Separate from the read so
+    the parse is smoke-tested on any machine, not only on Linux."""
+    return parse_items(blob.split(b"\0"))
+
+
+def parse_items(items):
+    """NUL-split environment entries as a dict, or None for none. The environment
+    ends at the first empty entry; an entry with no `=` is dropped, and a repeated
+    key keeps its last value (libc's getenv keeps the first; shells export none)."""
     env = {}
     for it in items:
         if not it:
-            break  # the environment ends at the first empty string
+            break
         k, eq, v = it.decode(errors="replace").partition("=")
         if eq:
             env[k] = v

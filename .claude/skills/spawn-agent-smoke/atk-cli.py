@@ -583,6 +583,42 @@ pf12 = os.path.join(tmp, "spawn-agent", "w9-p1.events", sid12 + ".profile")
 check("P12 spawn with no --config-dir still records '-'",
       bool(sid12) and os.path.exists(pf12) and open(pf12).read().strip() == "-", (rc, out, err))
 
+# 8d. #48 round-three follow-ups.
+#   Q1  the environment parse, bytes to dict, on a canned /proc/<pid>/environ blob,
+#       so the Linux path is tested on any machine
+#   Q2  a sidecar that is a directory -> a worded refusal, not IsADirectoryError
+#   Q3  a symlink planted at the sidecar's temp name -> a worded refusal, not
+#       FileExistsError, and nothing written through it
+blob = b"A=1\0PATH=/usr/bin:/x y\0NOEQUALS\0CLAUDE_CONFIG_DIR=/p with space\0EMPTY=\0\0STALE=after-end\0"
+rc, out, err = py("import atk, json\nprint(json.dumps(atk.parse_environ(%r)))" % blob)
+check("Q1 parse_environ: NUL-split, values whole, no-'=' dropped, stops at the first empty entry",
+      rc == 0 and json.loads(out) == {"A": "1", "PATH": "/usr/bin:/x y", "CLAUDE_CONFIG_DIR": "/p with space", "EMPTY": ""},
+      (out, err))
+rc, out, err = py("import atk, json\nprint(json.dumps(atk.parse_environ(b'')))")
+check("Q1b an empty blob (a zombie's environ) -> None", rc == 0 and out.strip() == "null", (out, err))
+
+led13 = os.path.join(tmp, "q2", "led.tsv")
+evd13 = os.path.splitext(led13)[0] + ".events"
+os.makedirs(os.path.join(evd13, SID9 + ".profile"))
+rc, out, err = py("import atk\ntry:\n    atk.requested_profile(%r, %r, 'w9')\n    print('PASSED')\n"
+                  "except atk.Refuse as e:\n    print('REFUSED', e)\nexcept Exception as e:\n    print('RAISED', type(e).__name__)"
+                  % (led13, SID9))
+check("Q2 a sidecar that is a directory -> a worded refusal", out.startswith("REFUSED") and "profile record" in out,
+      (out, err))
+led14 = os.path.join(tmp, "q3", "led.tsv")
+evd14 = os.path.splitext(led14)[0] + ".events"
+os.makedirs(evd14, mode=0o700)
+victim14 = os.path.join(tmp, "q3-victim")
+code = ("import atk, os\n"
+        "tmpname = '%%s.%%d.tmp' %% (atk.profile_path(%r, %r), os.getpid())\n"
+        "os.symlink(%r, tmpname)\n"
+        "try:\n    atk.record_profile(%r, %r, '-')\n    print('WROTE')\n"
+        "except atk.Refuse as e:\n    print('REFUSED', e)\nexcept Exception as e:\n    print('RAISED', type(e).__name__)"
+        % (led14, SID9, victim14, led14, SID9))
+rc, out, err = py(code)
+check("Q3 a symlink planted at the temp name -> a worded refusal, nothing written through it",
+      out.startswith("REFUSED") and not os.path.exists(victim14), (out, err))
+
 # c. a name appended under the lock is never appended twice
 LED4 = os.path.join(tmp, "dup", "led.tsv")
 os.makedirs(os.path.dirname(LED4))
