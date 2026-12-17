@@ -849,15 +849,23 @@ sys.exit(1 if any(bad) else 0)
 PY
 ```
 
-PASS on exactly these five lines, and exit 0:
+PASS on exactly these seven lines, and exit 0:
 
 ```
   hooks.json     -> present
   parses         -> ok
-  matcher        -> SendMessage, 1 command(s)
+  matcher        -> SendMessage, 2 command(s)
   command path   -> <plugin root>/hooks/spawn-agent-guard.py
   timeout        -> 10 seconds
+  command path   -> <plugin root>/skills/spawn-agent/lib/worker-event.py
+  timeout        -> 5 seconds
 ```
+
+**Two commands since 11k, in this order.** The second is the worker-side hook. On a
+`SendMessage` from a spawned worker it denies a send to a dead `uds:` socket and
+records failed sends. The two never both decide on one call, and 11k's X cases assert
+that. A count of 1 means that hook is not wired for `SendMessage`, so a stranded worker
+stays silent.
 
 **A missing line is the failure, which is why the expected output is enumerated rather
 than described.** The first version of this block iterated the command's tokens and
@@ -2199,6 +2207,10 @@ for line in open(path):
         r = json.loads(line)
     except ValueError:
         continue
+    # The session's own records only. CLI 2.1.351 also writes `api-request-blob`
+    # records that repeat each tool_use, which counted one send as two.
+    if r.get('type') not in ('assistant', 'user'):
+        continue
     c = (r.get('message') or {}).get('content')
     if not isinstance(c, list):
         continue
@@ -2213,6 +2225,12 @@ for line in open(path):
 print('SendMessage calls=%d  refusals=%d' % (sends, refused))
 PY
 ```
+
+**It reads `assistant` and `user` records only, and that filter is a fix.** Measured
+2026-12-17 on CLI 2.1.351: the transcript also holds `api-request-blob` records that
+repeat each turn's `tool_use` blocks, so one send read `calls=2` and one refusal would
+have read `refusals=2`. The verdict rows still separated correctly, but only because
+they test 0 against at least 1.
 
 **That "no transcript" exit names two causes because its condition has two.** The same
 branch fires when the worker has genuinely taken no turn *and* when the transcript exists
@@ -2425,7 +2443,9 @@ Compare what you actually sent against the block at the top of this check:
 
 ## 9. `DONE`, from the run's own watcher — *core*
 
-PASS when the run's watcher prints `DONE <NAME>` — **or `GATE <NAME> -- "…"`**, which
+PASS when the run's watcher prints `DONE <NAME>` — **or `GATE <NAME> -- "…"`**, or
+**`STUCK <NAME> -- "…"`** (the same question, from a turn that delivered no
+`SendMessage`; see 11k), which
 is the same `busy → idle` transition rendered with the worker's closing words because
 they read as a question. Either is a PASS here; record which one you got and the literal
 line. This check proves the transition is *seen*. Whether the watcher tells the two
@@ -2488,8 +2508,8 @@ a live worker cannot be talked into fire as well.
 **11a to 11c run before teardown and use their own worker.** Before, because every line
 they produce comes from the run's watcher and teardown stops it. Their own worker,
 because 11c deliberately kills one, and killing the worker checks 7–10 rest on would
-destroy their evidence. **11d to 11j need none of it** — all seven are synthetic harnesses
-against `watch-workers.py`, hermetic through a fake `HOME`, and may be run at any point,
+destroy their evidence. **11d to 11k need none of it** — all eight are synthetic harnesses
+(11k also drives `me.py` and the two hooks), hermetic through a fake `HOME`, and may be run at any point,
 including after teardown.
 
 **Write its ledger row before you launch it**, exactly as 7b requires. This worker is as
@@ -2700,6 +2720,7 @@ guaranteed. The first two rows are the same side, told apart by 11e:
 | --- | --- |
 | `DONE <NAME2>` | it took a turn after unblocking — the normal case, and a PASS |
 | `GATE <NAME2> -- "…"` | the same turn, ended on a question of its own — also a PASS, and record the quoted words |
+| `STUCK <NAME2> -- "…"` | the same, but the question was asked only in its tab — a PASS here, record it, and read its screen |
 | `CLEAR <NAME2>` | it unblocked without taking a turn, so nothing is coming and the task would need re-sending |
 
 **Record which you got; do not chase the other.** `CLEAR` is the one line this suite
@@ -2969,21 +2990,29 @@ PASS on **exactly these fifteen lines, in this order**:
 
 ```
 DONE gate-probe
-GATE gate-probe -- "Apply commit "fix: tell a gate from an ending"? [y / n / edit]"
+STUCK gate-probe -- "Apply commit "fix: tell a gate from an ending"? [y / n / edit]"
 DONE gate-probe
-GATE gate-probe -- "Proceed to the release ceremony [yes / no]"
+STUCK gate-probe -- "Proceed to the release ceremony [yes / no]"
 DONE gate-probe
 DONE gate-probe
 DONE gate-probe
-GATE gate-probe -- "One line from you unblocks this:** if the ordering artifact doesn't count as red, I'll push and open the PR immediately -- and which session URL to use."
-GATE gate-probe -- "Waiting on your **commit approval** before touching `/ship-milestone` or `/pr`."
-GATE gate-probe -- "To proceed, just tell me directly here: push `chore/m138-m140-specs -u` and open the PR non-draft. I'll stay idle until then."
+STUCK gate-probe -- "One line from you unblocks this:** if the ordering artifact doesn't count as red, I'll push and open the PR immediately -- and which session URL to use."
+STUCK gate-probe -- "Waiting on your **commit approval** before touching `/ship-milestone` or `/pr`."
+STUCK gate-probe -- "To proceed, just tell me directly here: push `chore/m138-m140-specs -u` and open the PR non-draft. I'll stay idle until then."
 DONE gate-probe
 DONE gate-probe
 DONE gate-probe
 ATTN gate-probe
 CLEAR gate-probe
 ```
+
+**The five gates print as `STUCK`, not `GATE`, and that is correct.** Since 11k, a
+turn that ends on a question renders as `GATE` only when that turn also *delivered* a
+`SendMessage`, so the supervisor already has the words in chat. Otherwise it renders as
+`STUCK`, because the question is only on the worker's screen. These fixtures never send
+anything, so every gate here is `STUCK`. The predicate this check guards is the same one
+in both renderings. Read every `GATE` in the bullets below as "a gate, rendered `GATE` or
+`STUCK`". 11k asserts which rendering a turn gets.
 
 That is fifteen lines for fourteen transitions plus the `ATTN`. **Count first, then read
 the labels — and do not stop at the count.** It catches a lost or duplicated transition,
@@ -3434,13 +3463,74 @@ case fails except the X4b control** (8 of 16), because that watcher rejects each
 flag as a usage error. The C cases pass there for the same reason, so they guard the
 parser, not the feature. That contrast is the check.
 
+### 11k. The supervisor's address, failed sends, and `STUCK` — *synthetic*
+
+```bash
+python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/orch-address.py" "<plugin root>/skills/spawn-agent"
+```
+
+PASS on **exit 0** and a last line `PASS: 0 failure(s)`. It takes about forty seconds.
+It is hermetic: every case gets its own fake HOME, profile and TMPDIR, and no real session,
+ledger or socket is touched.
+
+What it guards is the incident of 2026-12-15..17, which happened three times. An
+orchestrator wrote its `uds:` socket into its workers' briefs. Its session then restarted:
+same session id, new pid, new socket. The workers sent to the dead socket, every send
+failed, and each worker asked its question in its own tab and went idle. The
+orchestrator's watcher was piped through `grep -vE "^(DONE|CLEAR|GATE|ATTN|STILL ATTN) "`,
+which dropped the `GATE` that was the only trace. Five groups:
+
+- **P, the address.** `me.py supervisor` finds the `.owner` beside the ledger through
+  `AGENT_TOOLKIT_EVENTS`, then resolves that session id to the **live** socket. A dead
+  pid's record left on disk by the restart is skipped (P2). Everything it cannot prove is
+  refused with a message and never printed as an empty address: the supervisor not
+  running, two live holders of the id, no env, no `.owner`, no socket.
+- **H, the hook.** `worker-event.py` gets recorded payloads. A send whose result is
+  `success: false` writes a `sendfail` line, and so does a `PostToolUseFailure`. That is
+  the measured shape, because a send to a dead socket is not a tool error. A delivered send
+  writes `sent`. A `PreToolUse` to a `uds:` socket with no live session is **denied**, and
+  the reason names the supervisor's live address. The message body is never recorded. A
+  hand-started session (no env) gets nothing.
+- **X, one decision per call.** The guard and the hook both run on every `SendMessage`.
+  For six targets, with and without the env, at most one of them decides, and each
+  decides what it should: deny on a dead socket, ask on a live stranger.
+- **W, the watcher.** `SENDFAIL` is printed once per failed call, with the time. A turn
+  ending on a question with no delivered send is `STUCK`. It repeats as `STILL STUCK` and
+  shows up in `SWEEP … stuck`, and it ends when the worker works again. With a delivered
+  send it is `GATE`, as before. A failed send that was retried successfully counts as
+  heard; a denied one does not; a send from an earlier turn does not cover this one. A
+  re-armed watcher reports a failure that is still standing and a worker already stuck,
+  and does not report a failure that a later delivery recovered from. The incident's own
+  grep hides none of the new lines (W1f), and neither does `--only-blocking` (W8).
+  Hostile text in a failure is redacted (W9).
+- **C, a worker restarted with `--resume`.** `occupant.py` accepts a `claude` on the
+  tty whose registry record, keyed by its own pid, carries the row's minted id, even
+  though its pin is stale and its argv says `--resume` (C1, C6 across profiles). It
+  accepts nothing weaker: a record naming another session (C4), a record whose own pid
+  disagrees with its filename (C5), and a second `claude` named alone as the stranger
+  (C3). The three older answers are unchanged (C7–C10). The harness stubs only `ps`'s
+  view of the tty, and runs the real `main()`.
+- **rv-52's three should-fix items.** H11: a *listening* socket with no record the
+  worker can see is never denied (a supervisor in an unswept profile); H12 and H13: a
+  refused or non-socket path still is. P10: a live pid whose socket is gone is not the
+  supervisor. W10: a task-notification turn after a delivered question stays `GATE`;
+  W11 and W12: the walk-back stops at a real prompt and at a peer message.
+- **L, before this change.** Old-vocabulary events, a transcript from before `promptId`,
+  a 6-column row, and a ledger an older atk.py wrote all still read.
+
+**Against c163bab, H11, P10 and W10 fail** (H12, H13, W11 and W12 are guards and pass on both). **Against the occupant.py before the C fix, C1, C3, C4 and C6 fail**, and C2 passes
+there too (the argv join already matched `--resume <id>` on an unpinned row), so C2 is
+a control. **Against df85018's scripts, 28 cases fail**: every P, H, W and X case that needs the new
+code. The regression cases pass there too: W2, W3 and W6 (a `GATE` with a delivered send,
+and `DONE`), L1, L2, and every X case except the dead socket. That contrast is the check.
+
 ## 13. The scripted CLI — `atk.py` — *synthetic, and one live run*
 
 ```bash
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and seventy-six `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and seventy-eight `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3479,6 +3569,11 @@ caller. Nothing is placed and no worker starts.
   - R3–R3c: `key` and `answer` refuse a foreign or missing `.owner` before any
     host call.
   - R4: the `--row` alternation is grouped and tested on the cursor line only.
+  - R4b: `--row` is a search over the highlighted row's text, like `--question`,
+    so `One FR per module` finds `❯ 1. One FR per module (Recommended)`.
+  - R4c: the pattern must match exactly one option row on screen. `Yes` on a
+    permission dialog matches `1. Yes` and `2. Yes, and allow all edits`, and is
+    refused even with the cursor on 2 (rv-52).
   - R5: 8 appenders and 8 rewriters run in parallel and lose no row.
   - R6–R6c: herdr closes the tab only when the worker's pane is alone in it.
     These cases run against a fake `herdr` on `PATH`.
@@ -3526,6 +3621,8 @@ caller. Nothing is placed and no worker starts.
 | key forces always | R2 |
 | no ownership check in `key` | R3, R3c |
 | ungrouped `--row` | R4 |
+| `--row` anchored at the row's first character | R4b |
+| no ambiguity check (the search alone) | R4c |
 | no ledger lock | R5 |
 | tab close always | R6b, R6c |
 | empty pid pinned | R7 |

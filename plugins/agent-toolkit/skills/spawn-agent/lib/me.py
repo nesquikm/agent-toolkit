@@ -3,6 +3,20 @@
 
 Usage: me.py            ->  <name>\\t<uds:address>\\t<sessionId>
        me.py sessionId  ->  one field (name | address | sessionId)
+       me.py supervisor [field]
+                        ->  the same three, or one, for the LIVE session that
+                            spawned this one (a worker's "reply to" address)
+
+`supervisor` is the address a worker sends to, resolved at the moment it sends.
+A worker must not keep the socket it was given: the supervisor's socket is named
+for its pid, and a supervisor that restarts (`claude --resume <id>`) comes back
+under a new pid and a new socket with the same session id. Measured 2026-12-15..17,
+three times: workers sent to the dead socket, the sends failed, and each asked
+its question in its own tab where nobody was looking. The session id is what
+survives, and the ledger's `.owner` sidecar records it; the worker finds that
+sidecar through AGENT_TOOLKIT_EVENTS, which every atk.py spawn sets. See
+peer.supervisor() for the chain and its refusals. It does not walk the process
+tree -- nothing about the supervisor depends on which process is asking.
 
 Three things a session cannot look up about itself through any tool, and all three
 are needed:
@@ -77,10 +91,29 @@ def claude_ancestor(pid):
     sys.exit(f"me: no claude ancestor within 8 levels of pid {os.getppid()}")
 
 
+def supervisor_main(field):
+    if field is not None and field not in FIELDS:
+        sys.exit(f"usage: me.py supervisor [{' | '.join(FIELDS)}]")
+    rec, why = peer.supervisor()
+    if rec is None:
+        sys.exit(f"me: supervisor: {why}")
+    out = {
+        "name": rec.get("name", ""),
+        "address": "uds:" + rec["messagingSocketPath"],
+        "sessionId": rec.get("sessionId", ""),
+    }
+    print(out[field] if field else "\t".join(out[f] for f in FIELDS))
+    return 0
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "supervisor":
+        if len(sys.argv) > 3:
+            sys.exit(f"usage: me.py supervisor [{' | '.join(FIELDS)}]")
+        return supervisor_main(sys.argv[2] if len(sys.argv) > 2 else None)
     field = sys.argv[1] if len(sys.argv) > 1 else None
     if field is not None and field not in FIELDS:
-        sys.exit(f"usage: me.py [{' | '.join(FIELDS)}]")
+        sys.exit(f"usage: me.py [{' | '.join(FIELDS)} | supervisor [field]]")
 
     pid = claude_ancestor(os.getppid())
 

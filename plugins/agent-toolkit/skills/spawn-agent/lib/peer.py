@@ -94,6 +94,79 @@ def find(name):
     return hits[0] if hits else None
 
 
+def by_session(sid):
+    """Every LIVE registry record whose sessionId is `sid`, one per pid.
+
+    The other lookup this file offers, and the one that may hand out an address:
+    it resolves by a session id a ledger recorded (`.owner`), not by a name
+    anybody may hold. The id survives what the pid and the socket do not -- a
+    `claude --resume <id>` comes back under a new pid with a new socket and the
+    same sessionId -- so this is how a worker finds its supervisor after a
+    restart. A record left behind by the dead pid is dropped by alive(). More
+    than one live record is returned as found; the caller decides what two
+    holders of one id mean (`--session-id` reserves nothing).
+    """
+    want = (sid or "").strip().lower()
+    if not want:
+        return []
+    hits = {}
+    for d in roots():
+        for path in glob.glob(os.path.join(glob.escape(d), "sessions", "*.json")):
+            try:
+                with open(path) as fh:
+                    rec = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if (
+                isinstance(rec, dict)
+                and str(rec.get("sessionId") or "").lower() == want
+                and alive(rec.get("pid"))
+            ):
+                hits.setdefault(rec.get("pid"), rec)
+    return list(hits.values())
+
+
+def supervisor(events=None):
+    """(record, None) for the live session that spawned this worker, or
+    (None, why) -- why is a sentence fit to show the worker.
+
+    `events` defaults to $AGENT_TOOLKIT_EVENTS, which every atk.py spawn sets to
+    `<ledger minus .tsv>.events`. Beside it sits `<ledger minus .tsv>.owner`, the
+    supervisor's session id, written by the setup block. That is the whole chain:
+    no host command, no brief text, and nothing that a restart of the supervisor
+    invalidates -- the ledger is named for the supervisor's slot and the sidecar
+    for its session id, and both survive a `claude --resume`.
+    """
+    events = os.environ.get("AGENT_TOOLKIT_EVENTS", "") if events is None else events
+    if not events:
+        return None, ("not a spawned worker: AGENT_TOOLKIT_EVENTS is unset (only an atk.py spawn "
+                      "sets it); use the address written in your task")
+    if not events.endswith(".events") or not os.path.isabs(events):
+        return None, "AGENT_TOOLKIT_EVENTS is not a ledger's .events path: %r" % events
+    owner = events[: -len(".events")] + ".owner"
+    try:
+        with open(owner) as fh:
+            sid = fh.read().strip()
+    except OSError:
+        return None, "no %s: the run that spawned you has ended (teardown removes it)" % owner
+    if not sid:
+        return None, "%s is empty" % owner
+    # The socket must exist too: a dead supervisor's record whose pid was recycled
+    # by an unrelated process passes alive(), and two "live" holders would refuse
+    # (rv-52 nit). The live supervisor's own socket is always on disk.
+    hits = [r for r in by_session(sid)
+            if r.get("messagingSocketPath") and os.path.exists(r["messagingSocketPath"])]
+    if not hits:
+        return None, ("the session that spawned you (%s) is not running right now -- it may be "
+                      "restarting; retry in a few seconds. If it ran /clear its id changed, and "
+                      "only the address in your task can reach it" % sid)
+    if len(hits) > 1:
+        pids = ", ".join(str(r.get("pid")) for r in hits)
+        return None, "%d live sessions hold the supervisor's id %s (pids %s); refusing to pick one" % (
+            len(hits), sid, pids)
+    return hits[0], None
+
+
 # Fields this script will serve. `address` and `messagingSocketPath` are absent on
 # purpose, and their absence is the point: this script resolves by NAME, so anything
 # it printed would be an address for whatever session holds that name right now —

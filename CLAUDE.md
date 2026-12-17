@@ -15,8 +15,9 @@ The marketplace is deliberately named for agents, not for any one terminal. `cmu
 plugins/agent-toolkit/                   → The plugin (the only thing that ships)
 ├── .claude-plugin/plugin.json           → Plugin manifest
 ├── hooks/                               → plugin-level hooks; auto-discovered, not per-skill
-│   ├── hooks.json                       → PreToolUse on SendMessage → the guard; SessionStart and
-│   │                                      Pre/PostToolUse on AskUserQuestion → lib/worker-event.py
+│   ├── hooks.json                       → PreToolUse on SendMessage → the guard; SessionStart,
+│   │                                      Pre/PostToolUse on AskUserQuestion and Pre/Post/
+│   │                                      PostToolUseFailure on SendMessage → lib/worker-event.py
 │   └── spawn-agent-guard.py             → asks before a send lands in a session
 │                                          this run cannot prove it spawned
 └── skills/
@@ -24,11 +25,16 @@ plugins/agent-toolkit/                   → The plugin (the only thing that shi
         ├── SKILL.md                     → the host-agnostic core; contains NO terminal commands
         ├── lib/                         → host-agnostic, used by every host
         │   ├── atk.py                   → spawn / ready / key / answer / close as one CLI
-        │   ├── me.py                    → this session's own name / address / sessionId
+        │   ├── me.py                    → this session's own name / address / sessionId; with
+        │   │                              `supervisor`, the LIVE address of the session that
+        │   │                              spawned it (survives that session's restart)
         │   ├── occupant.py              → is our worker still the one in that slot?
         │   ├── owned.py                 → ledger row → a session this run PROVABLY spawned
-        │   ├── peer.py                  → is a name already taken? (pre-launch only)
-        │   ├── worker-event.py          → hook, inside a spawned worker: logs its questions as events
+        │   ├── peer.py                  → is a name already taken? (pre-launch only); and the
+        │   │                              supervisor's live record, by the .owner session id
+        │   ├── worker-event.py          → hook, inside a spawned worker: logs its questions and
+        │   │                              its failed sends as events; denies a send to a dead
+        │   │                              uds: socket with the supervisor's live address
         │   └── watch-workers.py         → polls the peer registry → one line per worker state change
         └── hosts/                       → one file per terminal; you read exactly one
             ├── cmux.md                  → placement, launch, keys, close — cmux
@@ -39,6 +45,22 @@ plugins/agent-toolkit/                   → The plugin (the only thing that shi
 .claude/skills/                          → this repo's own skills; NOT shipped
 ├── release/                             → /release — the release ceremony
 └── spawn-agent-smoke/                   → /spawn-agent-smoke — fourteen checks against the working tree
+    └── *.py                             → its hermetic harnesses; see Key Commands
+```
+
+## Key Commands
+
+The hermetic harnesses need no spawn, no host and no live session, so run all of them
+after any change to `lib/`, `hooks/` or `atk.py`, and before every `/release`. Each one exits 0
+only if every case passes. They are the synthetic checks 11g–11k and 13 of
+`/spawn-agent-smoke`, which documents what each one guards:
+
+```bash
+SK=plugins/agent-toolkit/skills/spawn-agent; H=.claude/skills/spawn-agent-smoke
+for t in watch-waits watch-reminders watch-events watch-flags; do python3 $H/$t.py $SK/lib/watch-workers.py || echo "FAIL $t"; done
+python3 $H/orch-address.py $SK || echo "FAIL orch-address"
+python3 $H/atk-cli.py $SK || echo "FAIL atk-cli"     # its ledger cases need a Claude Code session
+claude plugin validate ./plugins/agent-toolkit
 ```
 
 ## Conventions

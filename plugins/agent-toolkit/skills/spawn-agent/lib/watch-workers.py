@@ -48,8 +48,21 @@ blocked worker, one per new wait even when the state string has not changed:
                 that asks in prose and ends its turn is byte-identical to one
                 that finished, so the discriminator is its transcript, and the
                 line carries the closing words so a supervisor can route the
-                gate without reading a screen. DONE and GATE are the two
-                renderings of one transition and never both fire for it.
+                gate without reading a screen. DONE, GATE and STUCK are the
+                renderings of one transition and only one fires for it. GATE
+                needs the turn to have DELIVERED a SendMessage too: the
+                supervisor has heard the question.
+  STUCK <name>  the same, but nothing the worker sent that turn landed -- the
+                question is on its screen and nowhere else (the incident of
+                2026-12-15..17: a restarted supervisor, sends to its dead
+                socket, questions asked in tabs nobody watched). Sticky: STILL
+                STUCK <name> <age> on the reminder clock and `SWEEP <name> stuck
+                <age>` until the worker works again, and a re-armed watcher
+                reports one already stuck on first sight.
+  SENDFAIL <name> @HH:MM:SS -- <to> (<why>)   the worker's SendMessage failed,
+                from its own hook (lib/worker-event.py). Once per call; the time
+                is always printed. A re-armed watcher reports a failure no later
+                delivery has recovered from, however old.
   CLEAR <name>  stopped being blocked without a turn running — nothing to collect
   GONE  <name>  its process is no longer running (clean exit, crash, or kill)
   WARN  <text>  the watcher reporting on itself, never on a worker. Two kinds,
@@ -80,7 +93,7 @@ Flags that shape the stream rather than the watch:
   --exclude NAME   ignore this ledger row (repeatable, or a comma list): no
                    lines, and it does not count toward a deafness WARN.
   --only-blocking  print only what a human may need to act on: ASK, ATTN,
-                   STILL, GATE, SWEEP, WARN and EXPIRE. DONE, CLEAR and GONE
+                   STUCK, SENDFAIL, STILL, GATE, SWEEP, WARN and EXPIRE. DONE, CLEAR and GONE
                    are dropped.
   --stamp          add ` @HH:MM:SS` to ASK and STILL ASK lines (see above). Off
                    by default, so a watcher armed without it prints exactly
@@ -857,6 +870,129 @@ def tool_hint(names):
     return hint if len(hint) <= TOOL_HINT else hint[: TOOL_HINT - 3] + "..."
 
 
+def _result_failed(block, rec):
+    """Did this tool_result report a failed send? A send to a dead socket is NOT
+    `is_error`: it returns `{"success": false, ...}` as ordinary content
+    (measured on the incident's transcript, 2026-12-17). A hook deny is
+    `is_error`. Either is a send that did not land."""
+    if block.get("is_error"):
+        return True
+    tur = rec.get("toolUseResult")
+    if isinstance(tur, dict) and tur.get("success") is False:
+        return True
+    content = block.get("content")
+    if isinstance(content, list):
+        content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+    if isinstance(content, str) and content.lstrip().startswith("{"):
+        try:
+            return json.loads(content).get("success") is False
+        except (ValueError, AttributeError):
+            return False
+    return False
+
+
+# A turn the CLI starts by itself rather than for a human or a peer: a background
+# task reporting back (`task-notification`, 2,002 of them in 80 recent transcripts
+# here) or an automatic continuation. A worker that sent its question, started a
+# background agent and went idle is woken by the notification, and the turn that
+# ends "Still waiting for your GO?" has delivered nothing of its own -- but the
+# question was delivered, one turn earlier. So such a turn is read together with
+# the turn it continues (rv-52, should-fix 3).
+SELF_STARTED = frozenset({"task-notification", "auto-continuation"})
+
+
+def turn_sent(records):
+    """Did the turn that just ended deliver at least one SendMessage? True, False,
+    or None when the transcript window does not show the turn's start.
+
+    The turn is found by `promptId`: only user records carry it, and every tool
+    result in a turn carries the id of the prompt that started it (measured on
+    CLI 2.1.351). So the scan walks back from the end, keeps every assistant
+    record, reads every tool result of the current prompt's id, and stops at that
+    prompt itself or at a user record of another id. A turn whose prompt record is
+    SELF_STARTED does not stop the walk: the scan carries on into the turn before
+    it, and a delivered send anywhere in that span counts. A SendMessage whose
+    result is a failure (see _result_failed) does not count; one with no result in
+    the window does not either. Sub-agent records are skipped, as in
+    final_assistant_text: a sub-agent's send is not the worker's.
+    """
+    prompt = None
+    for rec in reversed(records):
+        if rec.get("type") == "user" and not rec.get("isSidechain") and rec.get("promptId"):
+            prompt = rec["promptId"]
+            break
+    if prompt is None:
+        return None
+    results = {}
+    for rec in reversed(records):
+        if rec.get("isSidechain"):
+            continue
+        kind = rec.get("type")
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        content = msg.get("content")
+        if kind == "user":
+            if not rec.get("promptId"):
+                continue
+            if prompt is None:
+                prompt = rec["promptId"]  # the turn a self-started one continues
+            if rec.get("promptId") != prompt:
+                return False
+            blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
+                if isinstance(content, list) else []
+            if not blocks:
+                # The prompt that started this turn. Nothing earlier counts --
+                # unless the CLI started it, in which case keep going.
+                if (rec.get("origin") or {}).get("kind") in SELF_STARTED:
+                    prompt = None
+                    continue
+                return False
+            for b in blocks:
+                results[b.get("tool_use_id")] = _result_failed(b, rec)
+        elif kind == "assistant" and isinstance(content, list):
+            for b in content:
+                if (
+                    isinstance(b, dict)
+                    and b.get("type") == "tool_use"
+                    and b.get("name") == "SendMessage"
+                    and results.get(b.get("id")) is False
+                ):
+                    return True
+    return None
+
+
+def gate_reading(source):
+    """(gate excerpt or None, did the turn deliver a SendMessage) for a worker
+    whose turn just ended. The second value is None when unknown.
+
+    The pair is what splits GATE from STUCK. A worker whose turn ends on a
+    question it ALSO sent to its supervisor has been heard: that is a GATE, and
+    the supervisor has the words in chat. A worker whose turn ends on a question
+    and sent nothing that landed has been heard by nobody -- the question exists
+    only on its screen. Measured 2026-12-15..17, three times: a supervisor
+    restarted, its workers' sends failed, and each asked in its own tab; the
+    GATE that reported it looked exactly like the routine "PLAN sent, waiting for
+    GO" GATE, and a hand filter that dropped those dropped this too.
+    """
+    path = transcript_path(*source) if source else None
+    if not path:
+        return None, None
+    gate = gate_excerpt(source)
+    if gate is None:
+        return None, None
+    for nbytes in TAIL_BYTES:
+        try:
+            records, whole = tail_records(path, nbytes)
+        except OSError:
+            return gate, None
+        try:
+            sent = turn_sent(records)
+        except Exception:
+            return gate, None
+        if sent is not None or whole:
+            return gate, sent
+    return gate, None
+
+
 # Set once, by the guard in gate_excerpt, so its WARN fires on the first failure
 # rather than on every transition after it.
 _PREDICATE_WARNED = False
@@ -1365,7 +1501,7 @@ def read_events(root, sids, cache):
     """
     if not os.path.isdir(root):
         return None
-    ev = {"pre": {}, "post": {}, "start": [], "seen": False}
+    ev = {"pre": {}, "post": {}, "start": [], "seen": False, "fail": {}, "sent": 0.0}
     for sid in {s.lower() for s in sids if s}:
         path = os.path.join(root, sid + ".jsonl")
         try:
@@ -1402,7 +1538,40 @@ def read_events(root, sids, cache):
                 ev["pre"][tid] = (r["t"], question_hint({"questions": r.get("q")}))
             elif kind == "post" and isinstance(tid, str):
                 ev["post"][tid] = r["t"]
+            elif kind == "sendfail":
+                # Keyed by tool_use_id, so the PreToolUse line and a Post line
+                # for the same call are one failure; by time when there is none.
+                key = tid if isinstance(tid, str) and tid else "t%r" % r["t"]
+                ev["fail"].setdefault(key, (r["t"], r.get("to"), r.get("why")))
+            elif kind == "sent":
+                ev["sent"] = max(ev["sent"], r["t"])
     return ev
+
+
+def open_sendfails(ev, floor):
+    """{key: (t, to, why)} of failed sends worth a SENDFAIL line: newer than
+    `floor` (what this watcher already printed past), and newer than the
+    worker's last DELIVERED send -- a worker that failed and then got through
+    has recovered, and a re-armed watcher must not replay that. A failure with
+    no later delivery is reported by a re-armed watcher whatever its age: the
+    incident's failures happened while the supervisor (and so its watcher) was
+    down, so a floor at the re-arm would have hidden exactly them."""
+    if not ev:
+        return {}
+    return {k: v for k, v in ev["fail"].items() if v[0] > ev["sent"] and v[0] > floor}
+
+
+def sendfail_line(name, t, to, why):
+    """`SENDFAIL <name> @HH:MM:SS -- <to> (<why>)`. The time is always printed:
+    a re-armed watcher reports old failures, and the line must say they are old.
+    `to` and `why` are worker-side text, so they go through safe_hint."""
+    try:
+        when = time.strftime(" @%H:%M:%S", time.localtime(float(t)))
+    except Exception:
+        when = ""
+    target = safe_hint(str(to or ""), TOOL_HINT) or "?"
+    reason = safe_hint(str(why or ""), HINT)
+    return f"SENDFAIL {name}{when}", f" -- {target}" + (f" ({reason})" if reason else "")
 
 
 def live_event_asks(ev, floor_t):
@@ -1729,6 +1898,11 @@ def main():
     # name -> (id, t) of the last ASK the events printed, so the reminder for that
     # wait repeats the stamp the ASK carried (see the reminders block).
     ev_asked = {}
+    # name -> sendfail keys already printed (see open_sendfails).
+    fail_said = {}
+    # name -> the clock of a worker STUCK on a question nobody was sent:
+    # {"start", "next", "step", "suffix"}. Dropped the moment it is not idle.
+    stuck = {}
     warned_hookless = False
     misses = {}
     paths = {}  # registry file -> its name, so a torn read is still attributable
@@ -1805,6 +1979,16 @@ def main():
             src = sources.get(name) or (None, None, None)
             ev = read_events(ev_root, (src[2], names.get(name, ("",))[0]), ev_cache)
             ev_open = live_event_asks(ev, attn_cutoff(state, mark, ev_idle.get(name, 0.0)))
+            # A send the worker could not deliver. Reported whatever the worker's
+            # state, because a worker that cannot reach its supervisor is the
+            # one thing it cannot report about itself.
+            fsaid = fail_said.setdefault(name, set())
+            for key, (ft, fto, fwhy) in sorted(open_sendfails(ev, 0.0).items(), key=lambda kv: kv[1][0]):
+                if key not in fsaid:
+                    fsaid.add(key)
+                    emit(*sendfail_line(name, ft, fto, fwhy))
+            if state != "idle":
+                stuck.pop(name, None)  # it is working again: someone answered
             said = ev_said.setdefault(name, set())
             fresh_ids = [i for i in sorted(ev_open, key=lambda i: ev_open[i][0]) if i not in said]
             if fresh_ids and state != "idle":
@@ -1855,6 +2039,24 @@ def main():
                     r = None  # a clock left by the other kind of wait
                 started = r["start"] if r else tick - wait_age(mark)
                 emit(f"SWEEP {name} {state} {age_text(tick - started)}", suffix)
+            if state == "idle" and name in stuck:
+                st = stuck[name]
+                if sweep_due:
+                    emit(f"SWEEP {name} stuck {age_text(tick - st['start'])}", st["suffix"])
+                if remind and tick >= st["next"]:
+                    emit(f"STILL STUCK {name} {age_text(tick - st['start'])}", st["suffix"])
+                    st["step"] = min(st["step"] * 2, remind_max)
+                    st["next"] = tick + st["step"]
+            if state == "idle" and was is None:
+                # First sight of an idle worker is silent -- except one stuck on a
+                # question nobody was sent. A re-armed watcher (and the incident's
+                # supervisor had just restarted, so its watcher was a re-armed one)
+                # must report that, or it is lost for good.
+                gate, sent = gate_reading(sources.get(name))
+                if gate and sent is not True:
+                    stuck[name] = {"start": tick - wait_age(mark), "next": tick + remind,
+                                   "step": remind, "suffix": f' -- "{gate}"'}
+                    emit(f"STUCK {name}", stuck[name]["suffix"])
             if was == state:
                 blocked = state in ("ask", "attn")
                 if not blocked:
@@ -1918,8 +2120,18 @@ def main():
                 # the line stops discriminating at all. That is why the
                 # predicates are graded on their false-positive rate rather than
                 # on the price of any single line.
-                gate = gate_excerpt(sources.get(name))
-                if gate:
+                gate, sent = gate_reading(sources.get(name))
+                if gate and sent is not True:
+                    # STUCK: the same turn end, but nothing the worker sent this
+                    # turn landed -- the question is on its screen and nowhere
+                    # else. Sticky, unlike GATE: STILL STUCK on the reminder
+                    # clock and `SWEEP <name> stuck` until the worker works again.
+                    # Unknown (`sent is None`) counts as not sent: the failure to
+                    # be loud about is the one that hides a question.
+                    stuck[name] = {"start": tick, "next": tick + remind, "step": remind,
+                                   "suffix": f' -- "{gate}"'}
+                    emit(f"STUCK {name}", stuck[name]["suffix"])
+                elif gate:
                     # The last-resort net under the reconfigure above. "It can
                     # never take a DONE away" is a claim about this line, so it
                     # is enforced on this line: whatever stops the excerpt from
@@ -1991,6 +2203,7 @@ def main():
             del seen[name]
             waits.pop(name, None)
             reminders.pop(name, None)
+            stuck.pop(name, None)
             del misses[name]
 
         # Never sleep past --for: with a long poll the EXPIRE line would land
