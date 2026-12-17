@@ -1,5 +1,5 @@
 {
-  "description": "Guards cross-session messaging: a PreToolUse hook on SendMessage that asks before a send lands in a live Claude Code session this run cannot prove it spawned. It never allows — it only ever stays silent or asks — and it returns immediately on a machine whose spawn ledger holds no .owner sidecar, so installing the plugin without ever spawning adds no prompts. It also records a spawned worker's question events (SessionStart, and Pre/PostToolUse on AskUserQuestion) for its run's watcher; that hook exits at once unless the spawn launch line set AGENT_TOOLKIT_EVENTS, so a session started by hand writes nothing.",
+  "description": "Guards cross-session messaging: a PreToolUse hook on SendMessage that asks before a send lands in a live Claude Code session this run cannot prove it spawned. It never allows — it only ever stays silent or asks — and it returns immediately on a machine whose spawn ledger holds no .owner sidecar, so installing the plugin without ever spawning adds no prompts. It also runs, inside a spawned worker only, a hook that records the worker's question events (SessionStart, and Pre/PostToolUse on AskUserQuestion) and its failed sends (Pre/PostToolUse and PostToolUseFailure on SendMessage) for its run's watcher, and denies a send to a dead uds: socket with the supervisor's live address. That hook exits at once unless the spawn launch line set AGENT_TOOLKIT_EVENTS, so a session started by hand writes nothing and is never denied.",
   "hooks": {
     "PreToolUse": [
       {
@@ -21,6 +21,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/worker-event.py\"",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -33,10 +43,32 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/worker-event.py\"",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [
       {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/worker-event.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "SendMessage",
         "hooks": [
           {
             "type": "command",

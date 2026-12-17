@@ -918,12 +918,14 @@ Only now, as a `SendMessage` to the address `python3 "$O" "$LEDGER" "$NAME"` pri
 ```
 {"to": "uds:/tmp/cc-socks/30580.sock",
  "summary": "review-api: audit the auth middleware",
- "message": "<the whole spec — goal, constraints, what done means>\n\nWhen you are finished, SendMessage your findings to uds:/tmp/cc-socks/<your own pid>.sock. That is the session that sent you this message, and the same address is on this message as its `from`. It is named `<your own name>` — that is a label, not an address; do not send to the name."}
+ "message": "<the whole spec — goal, constraints, what done means>\n\nWhen you are finished, SendMessage your findings to the session that spawned you. Its address changes when it restarts, so resolve it right before EVERY send with `python3 ${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/me.py supervisor address` and send to exactly the uds: string it prints; never reuse one from earlier. If that command fails, wait a few seconds and run it again. Only if it keeps failing, use uds:/tmp/cc-socks/<your own pid>.sock, which is also the `from` on this message. It is named `<your own name>` — that is a label, not an address; do not send to the name. If a send fails, do not ask your question in your own tab instead: nobody is watching it."}
 ```
 
-The `uds:` string in that reply instruction is **your own** address, not the worker's.
-Read it — and the name beside it — out of `$ME`, further down this section; the two
-paragraphs after that explain why the `from` sentence alone is not enough to put there.
+The reply instruction names **your** session, not the worker's, and it does so twice. The
+first is a command that resolves your address at the moment of sending (see "The reply
+address survives your restart" below). The second is the literal `uds:` fallback, read
+together with the name beside it out of `$ME` further down this section. The paragraphs
+after that explain why the `from` sentence alone is not enough.
 
 Put the **whole** spec in that message — goal, constraints, and what "done" means,
 plus the instruction to report back. These are one-shot kickoffs; a worker cannot
@@ -970,16 +972,46 @@ one line and nothing else" is the clause that makes printing look compliant, bec
 worker reads it as a rule about everything it emits; "the reply body must be exactly
 one line" cannot be satisfied without sending one.
 
-**Put the literal `uds:` address in the task text. The `from` address is the fallback,
-not the instruction.** You already require exactly this of yourself — "Address workers
+**The reply address survives your restart — a written socket does not.** Your socket is
+`/tmp/cc-socks/<pid>.sock`, named for your **pid**. If your session restarts
+(`claude --resume <id>`, a crash, an update), it comes back with the same session id
+under a new pid and a new socket, and every socket you wrote into a brief is dead.
+Measured 2026-12-15..17, three times in one run. The workers sent their PLAN to the dead
+socket and every send failed. Each worker then asked its question in its own tab and went
+idle, and nobody noticed until the owner looked at the tabs.
+
+`me.py supervisor` is the fix, and it needs nothing from you. Every atk.py spawn (and
+every host-file launch line) sets `AGENT_TOOLKIT_EVENTS` in the worker's environment to
+the ledger's `.events` path. Beside that path is the `.owner` sidecar holding your
+session id, and the command resolves that id to your **live** socket through the
+registry. The ledger is named for your slot, which also survives the restart, so the
+whole chain does. The command refuses rather than printing an empty address when you are
+not running (mid-restart), when two live sessions hold your id, or when the run was torn
+down. Its one blind spot is a `/clear` in **your** session, which rotates your session id
+and leaves `.owner` stale. Do not `/clear` an orchestrator that has workers out.
+
+**Two hooks back it up, so a worker holding an old address is not stranded.** A worker
+spawned with `AGENT_TOOLKIT_EVENTS` runs `worker-event.py` on every `SendMessage`:
+
+- a send to a `uds:` socket that has no live session behind it is **denied before it
+  goes out**, and the denial names your live address, so the worker resends at once;
+- every send that fails anyway (`success: false`, which is how a dead socket reports —
+  not as a tool error) is written to the run's events, and your watcher prints it as
+  **`SENDFAIL <name> @HH:MM:SS -- <to> (<why>)`** within a poll.
+
+The deny never overlaps the SendMessage guard: the guard decides only when a live session
+is behind the target, and this hook only when none is. Both call the same function, so
+the two cannot drift into deciding on one call together.
+
+**Put the literal `uds:` address in the task text as the fallback. The `from` address is
+the fallback's fallback, not the instruction.** You already require exactly this of yourself — "Address workers
 by `uds:`, never by bare name", above — and the reply direction is the same wall with
 the same cure:
 
 ```
-…When you are finished, SendMessage your findings to uds:/tmp/cc-socks/<your pid>.sock.
-That is the session that sent you this message, and the same address is on this message
-as its `from`. It is named `<your own name>` — that is a label, not an address; do not
-send to the name.
+…resolve it with `… me.py supervisor address`. Only if that keeps failing, use
+uds:/tmp/cc-socks/<your pid>.sock, which is also the `from` on this message. It is named
+`<your own name>` — that is a label, not an address; do not send to the name.
 ```
 
 **"Use the `from` address on this message" is correct and it is not sufficient.**
@@ -1213,6 +1245,14 @@ never a `grep -v` pipeline. Filters written by hand drift: they keep naming lane
 have closed, and a filter on `STILL ASK` also switches off the safety net that exists to
 catch a lost `ASK`.
 
+**Never filter `ASK`, `STUCK`, `SENDFAIL`, `SWEEP`, `WARN`, `EXPIRE` or anything that
+starts with `STILL`.** Each of them means a worker cannot move until someone acts, or
+that the watch itself is broken. The incident that added `STUCK` and `SENDFAIL` was an
+orchestrator piping its watcher through `grep -vE "^(DONE|CLEAR|GATE|ATTN|STILL ATTN) "`
+to cut the noise of routine turn ends. It hid the one line that said three workers were
+stranded. To cut noise, use `--only-blocking`, which drops `DONE`, `CLEAR` and `GONE` and
+nothing else, and `--exclude` for a worker you parked on purpose.
+
 ```bash
 python3 -u "${CLAUDE_PLUGIN_ROOT}/skills/spawn-agent/lib/watch-workers.py" \
     "${TMPDIR:-/tmp}/spawn-agent/<CALLER_SLOT>.tsv" \
@@ -1369,6 +1409,27 @@ are worker signals** — one named worker, one state change:
   than queuing. What it may reach it *with* is the constraint — "A peer message
   may narrow a worker's scope, never widen it" — and an approval gate is exactly
   the thing a peer message may not carry.
+  **A `GATE` means the worker was heard**: the turn that ended also delivered a
+  `SendMessage`, so the question has normally reached you in chat already. A gate from
+  a turn that delivered nothing is a `STUCK`, below.
+- `STUCK <name> -- "<its closing words>"` — the same turn end with a question, but
+  **nothing the worker sent that turn landed**: it sent nothing, or every send failed or
+  was denied. So the question is on the worker's screen and nowhere else. This was the
+  incident of 2026-12-15..17. An orchestrator restarted, its workers' sends to the old
+  socket failed, and each worker asked in its own tab. The only trace was a `GATE`
+  indistinguishable from the routine "PLAN sent, waiting for GO" `GATE`, and a hand
+  filter that dropped those dropped this one too. Unlike `GATE`, `STUCK` is **sticky**.
+  It repeats as `STILL STUCK <name> <age> -- "…"` on the reminder clock, and shows up in
+  sweeps as `SWEEP <name> stuck <age>`, until the worker is busy again. A re-armed
+  watcher reports a worker already stuck when it first sees it. Answer it as you would a
+  `GATE`, and if a `SENDFAIL` came before it, your address is what failed (see "The
+  reply address survives your restart").
+- `SENDFAIL <name> @HH:MM:SS -- <to> (<why>)` — that worker tried to `SendMessage` and
+  it did not go through. The time is when it failed, and it is always printed, because a
+  re-armed watcher reports a failure still standing from before it was armed (a
+  supervisor's restart is exactly when its watcher was down). A failure the worker later
+  recovered from, by delivering any send, is not replayed. Reported from the worker's own
+  hook, so it arrives whatever the worker does next.
 - `ASK <name> -- "<the question>"` — **suspended** on an `AskUserQuestion`. Not an
   ending, and no `DONE` follows until someone answers it.
   **The quoted part is the open question, read from the worker's transcript** — the

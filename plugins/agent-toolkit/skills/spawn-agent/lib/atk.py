@@ -559,10 +559,17 @@ def key_mode(status, key):
 
 def highlighted(screen, row):
     """Is the dialog's highlighted line the row asked for? Only lines that carry
-    the cursor are tested, and the pattern is grouped, so an alternation cannot
-    match some other line (#45 review, 4)."""
-    pat = re.compile(r"❯ (?:%s)" % row)
-    return [l for l in screen.splitlines() if "❯" in l and pat.search(l)]
+    the cursor are tested, and only the text AFTER the cursor is searched, so a
+    pattern cannot match some other line (#45 review, 4).
+
+    A search, like --question, not an anchored match. The pattern used to be
+    glued to `❯ `, so it had to match from the row's first character -- and
+    a dialog row starts with its number: `--row "One FR per module"` was refused
+    with the very row highlighted, `❯ 1. One FR per module (Recommended)`, and
+    only `.*One FR per module.*` passed. An error that quotes the row it says
+    is not highlighted reads as a contradiction; the search removes it."""
+    pat = re.compile(row)
+    return [l for l in screen.splitlines() if "❯" in l and pat.search(l.split("❯", 1)[1])]
 
 
 def cmd_key(a):
@@ -596,7 +603,7 @@ def cmd_answer(a):
         raise Refuse("question not on screen: %r" % a.question)
     if not highlighted(scr, a.row):
         hl = [l for l in scr.splitlines() if "❯" in l]
-        raise Refuse("row not highlighted: %r; highlighted: %s" % (a.row, hl))
+        raise Refuse("no highlighted row contains a match for %r; highlighted: %s" % (a.row, hl))
     # Forced: the screen was just read and the dialog and its row verified.
     b.send_key(l1, a.key, force=True)
     print("answered %s with %s" % (a.name, a.key))
@@ -791,7 +798,9 @@ def parse(argv):
     s = sub.add_parser("answer")
     s.add_argument("name")
     s.add_argument("--question", required=True)
-    s.add_argument("--row", required=True)
+    s.add_argument("--row", required=True,
+                   help="regex SEARCHED in the highlighted row's text after the cursor "
+                        "(like --question), e.g. 'One FR per module'")
     s.add_argument("--key", default="enter")
     s = sub.add_parser("close")
     s.add_argument("name")
