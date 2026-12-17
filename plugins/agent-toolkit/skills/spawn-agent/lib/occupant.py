@@ -75,6 +75,11 @@ up.
     column 6 is anything else  join column 5 against the argv on that tty
     column 5 is empty too      nothing to join on at all -> exit 4
 
+And a third join, tried for any `claude` the first two reject: its registry
+record (keyed by its own pid) carries column 5's minted id. That is a worker
+restarted with `claude --resume`, which keeps its session id but changes both
+its pid and its argv -- see registered_as().
+
 The second join costs no extra `ps`: `claude_procs_on` already had the whole
 command line in its hand and threw it away after reading argv0.
 
@@ -112,9 +117,14 @@ in it is still ours to tidy up, and refusing there would leak a slot on every ru
 whose worker exited cleanly.
 """
 
+import json
 import os
 import subprocess
 import sys
+
+# peer.py owns the profile list; imported by path for owned.py's reason.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import peer  # noqa: E402
 
 
 def claude_procs_on(tty):
@@ -158,6 +168,43 @@ def row_for(ledger, name):
     return "", ""
 
 
+def registered_as(pid, sid):
+    """True when the live `claude` at `pid` is registered under session id `sid`.
+
+    The third join, and the only one that survives a restart. A worker restarted
+    with `claude --resume <its minted id>` keeps its session id and changes
+    everything else: a new pid (so column 6's pin is stale) and a new command line
+    (`--resume <id>`, not `--session-id <id>`). Both earlier joins called it a
+    stranger, so `atk.py close` refused it and nothing could close it. Measured
+    2026-12-17 on a scratch orchestrator resumed in place (pin 58132, live 77584).
+
+    The proof is the session id, not the argv: the registry record for this pid
+    -- the file the CLI writes for its own session, keyed by its own pid -- must
+    carry the minted id. That is the same evidence owned.py already joins on
+    first, so the slot check and the session check now agree about a resumed
+    worker. The minted id is unguessable, so a stranger cannot carry it; a
+    session that does carry it IS this run's worker, whoever typed the resume.
+    The pid is read from the record as well as from its filename, so a stale file
+    a recycled pid inherited cannot vouch for a newcomer.
+    """
+    want = (sid or "").strip().lower()
+    if not want:
+        return False
+    for root in peer.roots():
+        try:
+            with open(os.path.join(root, "sessions", "%d.json" % pid)) as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(rec, dict)
+            and rec.get("pid") == pid
+            and str(rec.get("sessionId") or "").lower() == want
+        ):
+            return True
+    return False
+
+
 def carries(cmd, sid):
     """True when this command line passes `sid` as an argument value."""
     want = sid.lower()
@@ -196,6 +243,12 @@ def main():
             file=sys.stderr,
         )
         return 4
+
+    if strangers and minted:
+        # A `claude` that fails the pid or argv join may still be this run's
+        # worker, restarted with --resume: ask the registry, by session id.
+        strangers = [p for p in strangers if not registered_as(p, minted)]
+        held += f", and none is registered under its minted id {minted}"
 
     if not strangers:
         return 0

@@ -2207,6 +2207,10 @@ for line in open(path):
         r = json.loads(line)
     except ValueError:
         continue
+    # The session's own records only. CLI 2.1.351 also writes `api-request-blob`
+    # records that repeat each tool_use, which counted one send as two.
+    if r.get('type') not in ('assistant', 'user'):
+        continue
     c = (r.get('message') or {}).get('content')
     if not isinstance(c, list):
         continue
@@ -2221,6 +2225,12 @@ for line in open(path):
 print('SendMessage calls=%d  refusals=%d' % (sends, refused))
 PY
 ```
+
+**It reads `assistant` and `user` records only, and that filter is a fix.** Measured
+2026-12-17 on CLI 2.1.351: the transcript also holds `api-request-blob` records that
+repeat each turn's `tool_use` blocks, so one send read `calls=2` and one refusal would
+have read `refusals=2`. The verdict rows still separated correctly, but only because
+they test 0 against at least 1.
 
 **That "no transcript" exit names two causes because its condition has two.** The same
 branch fires when the worker has genuinely taken no turn *and* when the transcript exists
@@ -3493,10 +3503,19 @@ which dropped the `GATE` that was the only trace. Five groups:
   and does not report a failure that a later delivery recovered from. The incident's own
   grep hides none of the new lines (W1f), and neither does `--only-blocking` (W8).
   Hostile text in a failure is redacted (W9).
+- **C, a worker restarted with `--resume`.** `occupant.py` accepts a `claude` on the
+  tty whose registry record, keyed by its own pid, carries the row's minted id, even
+  though its pin is stale and its argv says `--resume` (C1, C6 across profiles). It
+  accepts nothing weaker: a record naming another session (C4), a record whose own pid
+  disagrees with its filename (C5), and a second `claude` named alone as the stranger
+  (C3). The three older answers are unchanged (C7–C10). The harness stubs only `ps`'s
+  view of the tty, and runs the real `main()`.
 - **L, before this change.** Old-vocabulary events, a transcript from before `promptId`,
   a 6-column row, and a ledger an older atk.py wrote all still read.
 
-**Against df85018's scripts, 28 cases fail**: every P, H, W and X case that needs the new
+**Against the occupant.py before the C fix, C1, C3, C4 and C6 fail**, and C2 passes
+there too (the argv join already matched `--resume <id>` on an unpinned row), so C2 is
+a control. **Against df85018's scripts, 28 cases fail**: every P, H, W and X case that needs the new
 code. The regression cases pass there too: W2, W3 and W6 (a `GATE` with a delivered send,
 and `DONE`), L1, L2, and every X case except the dead socket. That contrast is the check.
 

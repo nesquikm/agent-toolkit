@@ -16,6 +16,8 @@ parent's; "dead" ones use the pid of a child that has already been reaped.
   W  watch-workers.py -- SENDFAIL, STUCK / STILL STUCK / SWEEP stuck, GATE only
      when the turn delivered a send, re-arm behaviour, and the incident's own
      grep filter, which must not hide any of them
+  C  occupant.py accepts a worker restarted with `claude --resume` by its session
+     id in the registry, and nothing weaker (argv, a recycled pid)
   L  a ledger and events directory written before this change still read
 
 Exit 0 only if every case passes.
@@ -465,6 +467,81 @@ time.sleep(4 * POLL)
 lines = r.finish()
 check("W9 a secret and an escape sequence in `why` never reach the line",
       len(lines) == 1 and "ghp_" not in lines[0] and "\x1b" not in lines[0], lines)
+
+# --- C: occupant.py and a worker restarted with --resume ------------------------------
+# occupant.py asks `ps` which claude sits on a tty. A harness cannot put a process
+# named claude on a tty, so the driver below stubs that one function and runs the
+# real main() -- every join, the registry lookup and the exit code are the shipped
+# code. LIVE is this process: a pid the registry records can point at honestly.
+OCC_DRIVER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import occupant
+procs = [(int(p), c) for p, c in (x.split(":", 1) for x in sys.argv[5:])]
+occupant.claude_procs_on = lambda tty: procs
+sys.argv = ["occupant.py", sys.argv[2], sys.argv[3], sys.argv[4]]
+sys.exit(occupant.main())
+"""
+
+
+def occupant(box, rows, procs, name="w1"):
+    with open(box.ledger, "w") as fh:
+        fh.write("".join("\t".join(r) + "\n" for r in rows))
+    args = [LIB, "ttys999", box.ledger, name] + ["%d:%s" % pc for pc in procs]
+    p = subprocess.run([sys.executable, "-c", OCC_DRIVER] + args, capture_output=True, text=True,
+                       env=box.env(events=False))
+    return p.returncode, p.stderr.strip()
+
+
+RESUMED = "claude -n w1 --resume " + WRK
+row_pinned_stale = ["w1", "L1", "L2", "spawned", WRK, str(DEAD), "cmux"]
+row_unpinned = ["w1", "L1", "L2", "spawned", WRK, "-", "cmux"]
+
+b = Box()
+b.record(LIVE, WRK, "w1")
+rc, err = occupant(b, [row_pinned_stale], [(LIVE, RESUMED)])
+check("C1 resumed worker: stale pin, argv has --resume, registry says our minted id -> 0", rc == 0, err)
+rc, err = occupant(b, [row_unpinned], [(LIVE, RESUMED)])
+check("C2 control: unpinned row, argv has only --resume <id> -> 0 (the argv join already took this)", rc == 0, err)
+rc, err = occupant(b, [row_pinned_stale], [(LIVE, RESUMED), (LIVE2, "claude")])
+check("C3 a second claude on that tty with no such record -> 3, naming only the stranger",
+      rc == 3 and str(LIVE2) in err and str(LIVE) not in err.split("did not start")[0], err)
+b.done()
+
+b = Box()
+b.record(LIVE, OTHER, "w1")
+rc, err = occupant(b, [row_pinned_stale], [(LIVE, RESUMED)])
+check("C4 the record names ANOTHER session id -> 3 (the argv saying --resume proves nothing)",
+      rc == 3 and "none is registered under its minted id" in err, err)
+b.done()
+
+b = Box()
+with open(os.path.join(b.prof, "sessions", "%d.json" % LIVE), "w") as fh:
+    json.dump({"pid": LIVE2, "sessionId": WRK, "name": "w1"}, fh)  # filename and pid disagree
+rc, err = occupant(b, [row_pinned_stale], [(LIVE, RESUMED)])
+check("C5 a record whose own pid is not the file's (recycled pid) vouches for nobody -> 3", rc == 3, err)
+b.done()
+
+b = Box()
+other = os.path.join(b.home, ".claude-other", "sessions")
+os.makedirs(other)
+with open(os.path.join(other, "%d.json" % LIVE), "w") as fh:
+    json.dump({"pid": LIVE, "sessionId": WRK.upper(), "name": "w1"}, fh)
+rc, err = occupant(b, [row_pinned_stale], [(LIVE, RESUMED)])
+check("C6 the record lives in another profile, id in upper case -> 0", rc == 0, err)
+b.done()
+
+b = Box()
+rc, err = occupant(b, [["w1", "L1", "L2", "spawned", "", "-", "cmux"]], [(LIVE, RESUMED)])
+check("C7 a row with no minted id still proves nothing -> 4", rc == 4, err)
+rc, err = occupant(b, [["w1", "L1", "L2", "spawned", WRK, str(LIVE), "cmux"]], [(LIVE, "claude")])
+check("C8 regression: the pinned pid itself -> 0", rc == 0, err)
+rc, err = occupant(b, [row_unpinned], [(LIVE, "claude -n w1 --session-id " + WRK)])
+check("C9 regression: unpinned, argv carries --session-id -> 0", rc == 0, err)
+rc, err = occupant(b, [row_unpinned], [])
+check("C10 regression: an empty slot -> 0", rc == 0, err)
+b.done()
+
 
 # --- L: a ledger and events written before this change ---------------------------------
 def old_world(rig):

@@ -377,6 +377,16 @@ passes that flag. Same guarantee as the mint, read one layer earlier — before 
 is a session to look up. So a refusal at a gate is a real stranger, and the
 keystroke that clears the gate is checked like everything else.
 
+**A worker restarted with `claude --resume` is still yours, and the check knows it.**
+A resume keeps the session id but changes the pid (so column 6's pin is stale) and the
+command line (`--resume <id>`, not `--session-id <id>`). So a `claude` that fails both
+joins above gets a third: its registry record, keyed by its own pid, must carry the
+minted id. That is the same session id `owned.py` joins on first, so the slot check and
+the session check agree. Before 2026-12-17 the check refused a resumed worker with
+exit 3, and `atk.py close`, `key` and `answer` could not reach it at all. A `/clear`
+after the resume rotates the id too, and that worker stays refused: nothing left on it
+proves it is yours.
+
 **A `PreToolUse` hook enforces this independently of you, and it ships with this
 plugin.** `hooks/spawn-agent-guard.py` is wired onto `SendMessage` by the plugin's own
 `hooks/hooks.json`, so it is live wherever this plugin is enabled — and **that is not
