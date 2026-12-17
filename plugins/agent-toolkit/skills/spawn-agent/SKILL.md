@@ -995,7 +995,9 @@ every host-file launch line) sets `AGENT_TOOLKIT_EVENTS` in the worker's environ
 the ledger's `.events` path. Beside that path is the `.owner` sidecar holding your
 session id, and the command resolves that id to your **live** socket through the
 registry. The ledger is named for your slot, which also survives the restart, so the
-whole chain does. The command refuses rather than printing an empty address when you are
+whole chain does. It is a Bash call, so in a worker that is not in auto mode each one can
+raise a permission prompt (an `ATTN` for you to clear). Spawn such workers in auto mode,
+or expect to approve it once. The command refuses rather than printing an empty address when you are
 not running (mid-restart), when two live sessions hold your id, or when the run was torn
 down. Its one blind spot is a `/clear` in **your** session, which rotates your session id
 and leaves `.owner` stale. Do not `/clear` an orchestrator that has workers out.
@@ -1004,7 +1006,12 @@ and leaves `.owner` stale. Do not `/clear` an orchestrator that has workers out.
 spawned with `AGENT_TOOLKIT_EVENTS` runs `worker-event.py` on every `SendMessage`:
 
 - a send to a `uds:` socket that has no live session behind it is **denied before it
-  goes out**, and the denial names your live address, so the worker resends at once;
+  goes out**, and the denial names your live address, so the worker resends at once.
+  "No live session" needs two things: no registry record the worker can see for that
+  pid, **and** a socket that cannot answer (the file is gone, or a connect is
+  refused). A missing record alone is not enough, because a supervisor whose
+  `CLAUDE_CONFIG_DIR` lies outside `~/.claude*` registers where the worker does not
+  look, and its socket still works;
 - every send that fails anyway (`success: false`, which is how a dead socket reports —
   not as a tool error) is written to the run's events, and your watcher prints it as
   **`SENDFAIL <name> @HH:MM:SS -- <to> (<why>)`** within a poll.
@@ -1420,8 +1427,11 @@ are worker signals** — one named worker, one state change:
   may narrow a worker's scope, never widen it" — and an approval gate is exactly
   the thing a peer message may not carry.
   **A `GATE` means the worker was heard**: the turn that ended also delivered a
-  `SendMessage`, so the question has normally reached you in chat already. A gate from
-  a turn that delivered nothing is a `STUCK`, below.
+  `SendMessage`, so the question has normally reached you in chat already. A turn the
+  CLI started by itself (a background task's notification, an auto-continuation) is
+  read together with the turn it continues, so a worker that sent its question, ran a
+  background agent and then repeats the question is still a `GATE`. A gate from a turn
+  that delivered nothing is a `STUCK`, below.
 - `STUCK <name> -- "<its closing words>"` — the same turn end with a question, but
   **nothing the worker sent that turn landed**: it sent nothing, or every send failed or
   was denied. So the question is on the worker's screen and nowhere else. This was the
@@ -2589,6 +2599,11 @@ python3 "$A" close  <name> [--busy-ok]
   nothing. Any other key is forced only after a screen read shows the dialog's
   cursor row. To select a row, use `answer`: it requires `waiting`, checks the
   question and that the cursor line itself matches `--row`, then presses the key.
+  `--row` is a search, like `--question`, and it must match **exactly one** option row
+  on screen. `--row Yes` on a permission dialog matches both `1. Yes` and `2. Yes, and
+  allow all edits this session`, so `answer` refuses and lists both rows, rather than
+  granting the wider option because the cursor happened to be on it. Anchor the pattern
+  (`'^1\. Yes$'`) or quote the distinguishing words.
   **Neither can reach a dialog shown before the worker registers**, such as a
   folder-trust gate on first launch, because both need `owned.py` to answer 0.
   If `ready` times out on one, read the screen and clear it with the host file's

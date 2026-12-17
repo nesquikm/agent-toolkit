@@ -63,6 +63,11 @@ def dead_pid():
 
 
 LIVE, LIVE2, DEAD = os.getpid(), os.getppid(), dead_pid()
+# Sockets live here. A record's socket file is created with the record; the dead
+# pid's is never created, so a "stale" address really has nothing on disk.
+SOCKDIR = tempfile.mkdtemp(prefix="ccs-")
+import atexit  # noqa: E402
+atexit.register(shutil.rmtree, SOCKDIR, True)
 
 
 class Box:
@@ -91,7 +96,9 @@ class Box:
     def record(self, pid, sid, name, sock=True, **extra):
         rec = {"pid": pid, "sessionId": sid, "name": name, "cwd": "/x", "status": "idle"}
         if sock:
-            rec["messagingSocketPath"] = "/tmp/cc-socks-fake/%d.sock" % pid
+            rec["messagingSocketPath"] = "%s/%d.sock" % (SOCKDIR, pid)
+            if pid != DEAD:  # a live session's socket is on disk; a dead one's is not
+                open(rec["messagingSocketPath"], "a").close()
         rec.update(extra)
         with open(os.path.join(self.prof, "sessions", "%d.json" % pid), "w") as fh:
             json.dump(rec, fh)
@@ -140,16 +147,16 @@ b = Box()
 b.record(LIVE, SUP, "sup")
 rc, out, err = run([ME, "supervisor"], b.env())
 check("P1 resolves the .owner session id to its live socket",
-      rc == 0 and out.strip() == "sup\tuds:/tmp/cc-socks-fake/%d.sock\t%s" % (LIVE, SUP), (rc, out, err))
+      rc == 0 and out.strip() == "sup\tuds:%s/%d.sock\t%s" % (SOCKDIR, LIVE, SUP), (rc, out, err))
 rc, out, err = run([ME, "supervisor", "address"], b.env())
-check("P1b one field", rc == 0 and out.strip() == "uds:/tmp/cc-socks-fake/%d.sock" % LIVE, (rc, out, err))
+check("P1b one field", rc == 0 and out.strip() == "uds:%s/%d.sock" % (SOCKDIR, LIVE), (rc, out, err))
 
 # The restart: the old pid's record is still on disk (a killed session leaves it),
 # the new pid holds the same session id under a new socket.
 b.record(DEAD, SUP, "sup")
 rc, out, err = run([ME, "supervisor", "address"], b.env())
 check("P2 after a restart: the dead pid's record is skipped, the new socket wins",
-      rc == 0 and out.strip() == "uds:/tmp/cc-socks-fake/%d.sock" % LIVE, (rc, out, err))
+      rc == 0 and out.strip() == "uds:%s/%d.sock" % (SOCKDIR, LIVE), (rc, out, err))
 b.done()
 
 b = Box()
@@ -183,7 +190,7 @@ check("P9 a live supervisor with no socket -> refused, never an empty address", 
 b.done()
 
 # --- H: worker-event.py on SendMessage --------------------------------------------
-STALE_TO = "uds:/tmp/cc-socks-fake/%d.sock" % DEAD
+STALE_TO = "uds:%s/%d.sock" % (SOCKDIR, DEAD)
 
 
 def send_payload(event, to, tid="toolu_h", **kw):
@@ -218,12 +225,12 @@ n = len(b.ev_lines())
 rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", STALE_TO, "toolu_h4"))
 reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if decision(out) else ""
 check("H4 PreToolUse to a dead uds: socket -> deny naming the supervisor's live address",
-      rc == 0 and decision(out) == "deny" and ("uds:/tmp/cc-socks-fake/%d.sock" % LIVE) in reason
+      rc == 0 and decision(out) == "deny" and ("uds:%s/%d.sock" % (SOCKDIR, LIVE)) in reason
       and "me.py" in reason, (rc, out, err))
 check("H4b ...and a sendfail line for it", len(b.ev_lines()) == n + 1 and last(b).get("ev") == "sendfail"
       and last(b).get("id") == "toolu_h4", b.ev_lines()[-2:])
 n = len(b.ev_lines())
-rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", "uds:/tmp/cc-socks-fake/%d.sock" % LIVE))
+rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", "uds:%s/%d.sock" % (SOCKDIR, LIVE)))
 check("H5 PreToolUse to a live session -> silent, no event", rc == 0 and not out and len(b.ev_lines()) == n, out)
 rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", "sup"))
 check("H6 PreToolUse to a name -> silent", rc == 0 and not out and len(b.ev_lines()) == n, out)
@@ -247,6 +254,37 @@ rc, out, err = run([HOOK], b.env(), "not json")
 check("H10 garbage on stdin -> exit 0, silent", rc == 0 and not out and not err, (rc, out, err))
 b.done()
 
+# rv-52 should-fix 1: "no record I can see" is not "socket gone". A deny needs both.
+import socket as _socket  # noqa: E402
+b = Box()
+b.record(LIVE, SUP, "sup")
+listening = "%s/%d.sock" % (SOCKDIR, 99999)
+srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+srv.bind(listening)
+srv.listen(4)
+n = len(b.ev_lines())
+rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", "uds:" + listening, "toolu_h11"))
+check("H11 a LISTENING socket with no registry record (supervisor in an unswept profile) -> no deny, no event",
+      rc == 0 and not out and len(b.ev_lines()) == n, (out, b.ev_lines()[n:]))
+srv.close()
+rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", "uds:" + listening, "toolu_h12"))
+check("H12 the same path once nothing listens (stale socket file, ECONNREFUSED) -> deny",
+      decision(out) == "deny" and last(b).get("id") == "toolu_h12", out)
+plain = "%s/%d.sock" % (SOCKDIR, 99998)
+open(plain, "w").close()
+rc, out, err = hook(HOOK, b.env(), send_payload("PreToolUse", "uds:" + plain, "toolu_h13"))
+check("H13 a plain file where the socket should be (ENOTSOCK) -> deny", decision(out) == "deny", out)
+b.done()
+
+# rv-52 nit: a recycled pid keeps the dead supervisor's record "alive", but its socket is gone.
+b = Box()
+b.record(LIVE, SUP, "sup")
+os.remove("%s/%d.sock" % (SOCKDIR, LIVE))
+rc, out, err = run([ME, "supervisor"], b.env())
+check("P10 a live-pid record whose socket is gone is not the supervisor -> refused",
+      rc != 0 and not out and "not running" in err, (rc, out, err))
+b.done()
+
 # --- X: one hook decision per SendMessage -------------------------------------------
 b = Box(rows=[["w1", "L1", "L2", "spawned", WRK, str(LIVE2), "cmux"]])
 b.record(LIVE, SUP, "sup")                     # the supervisor, after its restart
@@ -255,8 +293,8 @@ b.record(LIVE2, WRK, "w1")                     # the worker itself
 b.record(1, OTHER, "stranger")
 targets = {
     "stale uds (dead pid)": STALE_TO,
-    "live supervisor": "uds:/tmp/cc-socks-fake/%d.sock" % LIVE,
-    "live stranger": "uds:/tmp/cc-socks-fake/1.sock",
+    "live supervisor": "uds:%s/%d.sock" % (SOCKDIR, LIVE),
+    "live stranger": "uds:%s/1.sock" % SOCKDIR,
     "stranger by name": "stranger",
     "unparseable uds": "uds:/tmp/weird.sock",
     "unknown name": "nobody-here",
@@ -447,6 +485,53 @@ check("W7b ...and a worker already STUCK on first sight", ('STUCK %s -- "%s"' % 
 check("W7c SWEEP lists it as stuck, with its age from the registry",
       any(re.match(r"SWEEP %s stuck (9|10|11)m -- " % NAME, l) for l in lines), lines)
 
+# W10. rv-52 should-fix 3: the question was SENT, then a background task's
+#      notification started a new turn that ends on the same question with no send.
+#      The supervisor already has it: GATE, not STUCK.
+def notify(rig, text, kind="task-notification"):
+    rig.n += 1
+    rig.tx({"type": "user", "promptId": "prompt-%d" % rig.n, "origin": {"kind": kind},
+            "message": {"role": "user", "content": "<task-notification>done</task-notification>"}},
+           {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+
+
+r = Rig(args=("--remind", "1", "--remind-max", "1"))
+r.reg("busy")
+turn(r, "PLAN sent, background check running.\n\nWaiting for your GO?", sends=[True])
+r.reg("idle")
+r.reg("busy")
+notify(r, "Background check done. Still waiting for your GO -- shall I proceed?")
+r.reg("idle")
+time.sleep(1.5)
+lines = r.finish()
+check("W10 a task-notification turn after a delivered question -> GATE, no STUCK",
+      lines == ['GATE %s -- "Waiting for your GO?"' % NAME,
+                'GATE %s -- "Background check done. Still waiting for your GO -- shall I proceed?"' % NAME], lines)
+
+# W11. Walking back stops at a real prompt: a notification after an UNSENT question is still STUCK.
+r = Rig()
+r.reg("busy")
+turn(r, Q)
+r.reg("idle")
+r.reg("busy")
+notify(r, "Done in the background. " + Q, kind="auto-continuation")
+r.reg("idle")
+lines = r.finish()
+check("W11 a self-started turn after a question nobody was sent -> STUCK both times",
+      lines == ['STUCK %s -- "%s"' % (NAME, Q), 'STUCK %s -- "Done in the background. %s"' % (NAME, Q)], lines)
+
+# W12. A peer message is a real prompt: the send before it does not cover the turn it starts.
+r = Rig()
+r.reg("busy")
+turn(r, "Report sent.", sends=[True])
+r.reg("idle")
+r.reg("busy")
+notify(r, Q, kind="peer")
+r.reg("idle")
+lines = r.finish()
+check("W12 a peer-message turn is not walked past -> DONE, then STUCK",
+      lines == ["DONE " + NAME, 'STUCK %s -- "%s"' % (NAME, Q)], lines)
+
 # W8. --only-blocking keeps every new kind.
 r = Rig(args=("--only-blocking", "--remind", "1", "--remind-max", "1"))
 r.reg("busy")
@@ -572,7 +657,7 @@ for f in ("w.jsonl",):
 b.record(LIVE, SUP, "sup")
 rc, out, err = run([ME, "supervisor", "address"], b.env())
 check("L3 a ledger atk.py wrote before this change resolves its supervisor",
-      rc == 0 and out.strip() == "uds:/tmp/cc-socks-fake/%d.sock" % LIVE, (rc, out, err))
+      rc == 0 and out.strip() == "uds:%s/%d.sock" % (SOCKDIR, LIVE), (rc, out, err))
 b.done()
 
 print("%s: %d failure(s)" % ("PASS" if not fails else "FAIL", fails))

@@ -151,7 +151,11 @@ def supervisor(events=None):
         return None, "no %s: the run that spawned you has ended (teardown removes it)" % owner
     if not sid:
         return None, "%s is empty" % owner
-    hits = [r for r in by_session(sid) if r.get("messagingSocketPath")]
+    # The socket must exist too: a dead supervisor's record whose pid was recycled
+    # by an unrelated process passes alive(), and two "live" holders would refuse
+    # (rv-52 nit). The live supervisor's own socket is always on disk.
+    hits = [r for r in by_session(sid)
+            if r.get("messagingSocketPath") and os.path.exists(r["messagingSocketPath"])]
     if not hits:
         return None, ("the session that spawned you (%s) is not running right now -- it may be "
                       "restarting; retry in a few seconds. If it ran /clear its id changed, and "

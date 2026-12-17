@@ -105,6 +105,36 @@ def _guard():
 
 STALE = "no live session behind that socket"
 WHY = 160
+CONNECT_S = 0.5
+
+
+def socket_dead(path):
+    """True only when nothing can be listening at `path`: the file is gone, or a
+    connect to it is refused. Anything else -- it accepted, it timed out, some
+    other error -- is "maybe alive", and a maybe-alive socket is never denied.
+
+    The registry cannot decide this on its own. "No record in the profiles this
+    worker can see" is not "socket gone" (rv-52, should-fix 1): a supervisor whose
+    CLAUDE_CONFIG_DIR lies outside ~/.claude* registers where a worker does not
+    look, and a torn registry file reads as no record. Denying those would strand
+    the very worker this hook exists to rescue, on a send that would have landed.
+    So the deny needs both: no record AND a socket that cannot answer. The
+    connect is made only on that rare path, and closed at once without a byte.
+    """
+    import errno
+    import socket
+
+    if not os.path.exists(path):
+        return True
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(CONNECT_S)
+    try:
+        s.connect(path)
+    except OSError as e:
+        return e.errno in (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK)
+    finally:
+        s.close()
+    return False
 
 
 def send_failure(payload):
@@ -153,6 +183,8 @@ def on_send(payload, root, sid):
     rec, label = g.target_record(to, g.live_sessions())
     if rec is not None or label != STALE:
         return ""  # a live session, or not a peer at all: the guard's business
+    if not socket_dead(to[4:]):
+        return ""  # something answers there; only the send itself can tell
     # A send that cannot succeed. Record it now -- the watcher prints SENDFAIL
     # within a poll -- and deny it, so the worker gets the live address instead
     # of an ENOENT that tells it to go guess with ListAgents.

@@ -569,7 +569,39 @@ def highlighted(screen, row):
     only `.*One FR per module.*` passed. An error that quotes the row it says
     is not highlighted reads as a contradiction; the search removes it."""
     pat = re.compile(row)
-    return [l for l in screen.splitlines() if "❯" in l and pat.search(l.split("❯", 1)[1])]
+    return [l for l in screen.splitlines() if "❯" in l and pat.search(l.split("❯", 1)[1].strip())]
+
+
+# A dialog's option row: the cursor row, or any numbered row (`  2. Yes, and…`).
+OPTION_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
+
+
+def option_rows(screen):
+    """The text of every option row on screen, cursor stripped: the row under the
+    cursor, and every numbered row. An unnumbered dialog shows only its cursor
+    row here, which is the most this can see of it."""
+    out = []
+    for l in screen.splitlines():
+        if "❯" in l:
+            out.append(l.split("❯", 1)[1].strip())
+        elif OPTION_ROW.match(l):
+            out.append(l.strip())
+    return out
+
+
+def ambiguous_row(screen, row):
+    """The option rows `--row` matches, when that is more than one, else [].
+
+    A search can match a wider option than the one meant (rv-52, should-fix 2):
+    on a permission dialog `--row Yes` matches both `1. Yes` and `2. Yes, and
+    allow all edits this session`, and with the cursor on 2 the old check said
+    "highlighted" and the enter granted the session-wide option. So the pattern
+    must pick out exactly one option row on the whole screen, not just match the
+    highlighted one. That also covers the case where a shorter, exact option
+    exists beside the highlighted one: it matches too, so the pattern names two."""
+    pat = re.compile(row)
+    hits = [t for t in option_rows(screen) if pat.search(t)]
+    return hits if len(hits) > 1 else []
 
 
 def cmd_key(a):
@@ -604,6 +636,11 @@ def cmd_answer(a):
     if not highlighted(scr, a.row):
         hl = [l for l in scr.splitlines() if "❯" in l]
         raise Refuse("no highlighted row contains a match for %r; highlighted: %s" % (a.row, hl))
+    many = ambiguous_row(scr, a.row)
+    if many:
+        raise Refuse("--row %r matches %d option rows, so it does not say which one you mean: %s. "
+                     "Give a pattern only one row matches (anchor it, e.g. '^1\\. Yes$' or "
+                     "'Yes, and allow')" % (a.row, len(many), many))
     # Forced: the screen was just read and the dialog and its row verified.
     b.send_key(l1, a.key, force=True)
     print("answered %s with %s" % (a.name, a.key))
@@ -800,7 +837,8 @@ def parse(argv):
     s.add_argument("--question", required=True)
     s.add_argument("--row", required=True,
                    help="regex SEARCHED in the highlighted row's text after the cursor "
-                        "(like --question), e.g. 'One FR per module'")
+                        "(like --question), e.g. 'One FR per module'. It must match exactly "
+                        "one option row on screen, or answer refuses")
     s.add_argument("--key", default="enter")
     s = sub.add_parser("close")
     s.add_argument("name")

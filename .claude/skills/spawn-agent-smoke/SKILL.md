@@ -3510,10 +3510,15 @@ which dropped the `GATE` that was the only trace. Five groups:
   disagrees with its filename (C5), and a second `claude` named alone as the stranger
   (C3). The three older answers are unchanged (C7–C10). The harness stubs only `ps`'s
   view of the tty, and runs the real `main()`.
+- **rv-52's three should-fix items.** H11: a *listening* socket with no record the
+  worker can see is never denied (a supervisor in an unswept profile); H12 and H13: a
+  refused or non-socket path still is. P10: a live pid whose socket is gone is not the
+  supervisor. W10: a task-notification turn after a delivered question stays `GATE`;
+  W11 and W12: the walk-back stops at a real prompt and at a peer message.
 - **L, before this change.** Old-vocabulary events, a transcript from before `promptId`,
   a 6-column row, and a ledger an older atk.py wrote all still read.
 
-**Against the occupant.py before the C fix, C1, C3, C4 and C6 fail**, and C2 passes
+**Against c163bab, H11, P10 and W10 fail** (H12, H13, W11 and W12 are guards and pass on both). **Against the occupant.py before the C fix, C1, C3, C4 and C6 fail**, and C2 passes
 there too (the argv join already matched `--resume <id>` on an unpinned row), so C2 is
 a control. **Against df85018's scripts, 28 cases fail**: every P, H, W and X case that needs the new
 code. The regression cases pass there too: W2, W3 and W6 (a `GATE` with a delivered send,
@@ -3525,7 +3530,7 @@ and `DONE`), L1, L2, and every X case except the dead socket. That contrast is t
 python3 "$(git rev-parse --show-toplevel)/.claude/skills/spawn-agent-smoke/atk-cli.py" "<plugin root>/skills/spawn-agent"
 ```
 
-PASS is **exit 0** and seventy-seven `PASS` lines ending in `FAILURES: 0`. Run it from
+PASS is **exit 0** and seventy-eight `PASS` lines ending in `FAILURES: 0`. Run it from
 inside a Claude Code session, because the ledger cases need `me.py` to name the
 caller. Nothing is placed and no worker starts.
 
@@ -3566,6 +3571,9 @@ caller. Nothing is placed and no worker starts.
   - R4: the `--row` alternation is grouped and tested on the cursor line only.
   - R4b: `--row` is a search over the highlighted row's text, like `--question`,
     so `One FR per module` finds `❯ 1. One FR per module (Recommended)`.
+  - R4c: the pattern must match exactly one option row on screen. `Yes` on a
+    permission dialog matches `1. Yes` and `2. Yes, and allow all edits`, and is
+    refused even with the cursor on 2 (rv-52).
   - R5: 8 appenders and 8 rewriters run in parallel and lose no row.
   - R6–R6c: herdr closes the tab only when the worker's pane is alone in it.
     These cases run against a fake `herdr` on `PATH`.
@@ -3614,6 +3622,7 @@ caller. Nothing is placed and no worker starts.
 | no ownership check in `key` | R3, R3c |
 | ungrouped `--row` | R4 |
 | `--row` anchored at the row's first character | R4b |
+| no ambiguity check (the search alone) | R4c |
 | no ledger lock | R5 |
 | tab close always | R6b, R6c |
 | empty pid pinned | R7 |

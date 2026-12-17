@@ -891,6 +891,16 @@ def _result_failed(block, rec):
     return False
 
 
+# A turn the CLI starts by itself rather than for a human or a peer: a background
+# task reporting back (`task-notification`, 2,002 of them in 80 recent transcripts
+# here) or an automatic continuation. A worker that sent its question, started a
+# background agent and went idle is woken by the notification, and the turn that
+# ends "Still waiting for your GO?" has delivered nothing of its own -- but the
+# question was delivered, one turn earlier. So such a turn is read together with
+# the turn it continues (rv-52, should-fix 3).
+SELF_STARTED = frozenset({"task-notification", "auto-continuation"})
+
+
 def turn_sent(records):
     """Did the turn that just ended deliver at least one SendMessage? True, False,
     or None when the transcript window does not show the turn's start.
@@ -898,10 +908,12 @@ def turn_sent(records):
     The turn is found by `promptId`: only user records carry it, and every tool
     result in a turn carries the id of the prompt that started it (measured on
     CLI 2.1.351). So the scan walks back from the end, keeps every assistant
-    record, reads every tool result of the last prompt's id, and stops at that
-    prompt itself or at a user record of another id. A SendMessage whose result
-    is a failure (see _result_failed) does not count; one with no result in the
-    window does not either. Sub-agent records are skipped, as in
+    record, reads every tool result of the current prompt's id, and stops at that
+    prompt itself or at a user record of another id. A turn whose prompt record is
+    SELF_STARTED does not stop the walk: the scan carries on into the turn before
+    it, and a delivered send anywhere in that span counts. A SendMessage whose
+    result is a failure (see _result_failed) does not count; one with no result in
+    the window does not either. Sub-agent records are skipped, as in
     final_assistant_text: a sub-agent's send is not the worker's.
     """
     prompt = None
@@ -919,12 +931,21 @@ def turn_sent(records):
         msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
         content = msg.get("content")
         if kind == "user":
+            if not rec.get("promptId"):
+                continue
+            if prompt is None:
+                prompt = rec["promptId"]  # the turn a self-started one continues
             if rec.get("promptId") != prompt:
                 return False
             blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
                 if isinstance(content, list) else []
             if not blocks:
-                return False  # the prompt that started this turn: nothing earlier counts
+                # The prompt that started this turn. Nothing earlier counts --
+                # unless the CLI started it, in which case keep going.
+                if (rec.get("origin") or {}).get("kind") in SELF_STARTED:
+                    prompt = None
+                    continue
+                return False
             for b in blocks:
                 results[b.get("tool_use_id")] = _result_failed(b, rec)
         elif kind == "assistant" and isinstance(content, list):

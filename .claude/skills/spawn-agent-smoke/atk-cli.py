@@ -328,6 +328,19 @@ rc, out, err = py("import atk, json\nscr = %r\n"
                   "['One FR per module', '.*One FR per module.*', 'Recommended', 'BRAVO', '❯']]))" % scr)
 check("R4b --row searches the highlighted row's text, not a match from its first character",
       rc == 0 and out.strip() == "[true, true, true, false, false]", out + err)
+# 4c. ...but it must pick out exactly ONE option row on screen (rv-52, should-fix 2).
+#     On a permission dialog `Yes` matches `1. Yes` and the session-wide `2. Yes, and
+#     allow all edits`; with the cursor on 2 the search alone said "highlighted" and
+#     the enter granted the wider option. Each pair is [highlighted, ambiguous].
+perm = "Do you want to proceed?\n  1. Yes\n\u276f 2. Yes, and allow all edits this session\n  3. No\n"
+near = "Pick one\n  1. Option A\n\u276f 2. Option AB (Alternative)\n"
+rc, out, err = py("import atk, json\nperm = %r\nnear = %r\n"
+                  "f = lambda s, r: [bool(atk.highlighted(s, r)), bool(atk.ambiguous_row(s, r))]\n"
+                  "print(json.dumps([f(perm, 'Yes'), f(perm, 'allow all edits'), f(perm, r'^2\\. Yes'),"
+                  " f(near, 'Option A'), f(near, r'Option A\\b'), f(near, 'AB')]))" % (perm, near))
+check("R4c --row matching two option rows is ambiguous, even when the highlighted one matches",
+      rc == 0 and json.loads(out) == [[True, True], [True, False], [True, False],
+                                      [True, True], [False, False], [True, False]], out + err)
 
 # 5. appends and rewrites in parallel lose nothing
 LED3 = os.path.join(tmp, "race", "led.tsv")
